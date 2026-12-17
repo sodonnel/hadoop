@@ -1877,6 +1877,8 @@ public abstract class Server {
     private final ServerSocketChannel acceptChannel;
     private final EventLoopGroup acceptGroup;
     private final EventLoopGroup ioGroup;
+    /** The ioGroup's threads, so that doStop() can interrupt them. */
+    private final TrackingThreadFactory ioThreads;
     private final io.netty.channel.Channel serverChannel;
     private final int listenPort;
     private volatile boolean isOnAuxiliaryPort;
@@ -1903,6 +1905,7 @@ public abstract class Server {
       acceptChannel = ServerSocketChannel.open();
       EventLoopGroup accept = null;
       EventLoopGroup io = null;
+      TrackingThreadFactory ioFactory = null;
       try {
         acceptChannel.setOption(StandardSocketOptions.SO_REUSEADDR, reuseAddr);
         bind(acceptChannel.socket(), address, backlogLength, conf,
@@ -1910,8 +1913,9 @@ public abstract class Server {
         listenPort = acceptChannel.socket().getLocalPort();
         accept = new NioEventLoopGroup(1, new DefaultThreadFactory(
             "IPC Server netty acceptor on port " + listenPort, true));
-        io = new NioEventLoopGroup(readThreads, new DefaultThreadFactory(
-            "IPC Server netty reader on port " + listenPort, true));
+        ioFactory = new TrackingThreadFactory(
+            "IPC Server netty reader on port " + listenPort);
+        io = new NioEventLoopGroup(readThreads, ioFactory);
         ServerBootstrap bootstrap = new ServerBootstrap()
             .group(accept, io)
             .channelFactory((io.netty.channel.ChannelFactory<ServerChannel>)
@@ -1949,6 +1953,7 @@ public abstract class Server {
       }
       acceptGroup = accept;
       ioGroup = io;
+      ioThreads = ioFactory;
       LOG.info("Listener (Netty{}) at {}:{}", sslFactory != null ? ", TLS" : "",
           bindAddress, listenPort);
     }
@@ -1989,6 +1994,11 @@ public abstract class Server {
       connectionManager.closeAll();
       acceptGroup.shutdownGracefully(0, 2, TimeUnit.SECONDS);
       ioGroup.shutdownGracefully(0, 2, TimeUnit.SECONDS);
+      // Like Reader.shutdown(): an event loop can be blocked in
+      // callQueue.put() when the queue is full, and once the handlers have
+      // stopped nothing will drain it. Interrupt the loops so they can exit.
+      // A loop that is selecting just wakes up.
+      ioThreads.interruptAll();
       acceptGroup.terminationFuture().awaitUninterruptibly(5, TimeUnit.SECONDS);
       ioGroup.terminationFuture().awaitUninterruptibly(5, TimeUnit.SECONDS);
     }
@@ -2001,6 +2011,29 @@ public abstract class Server {
     @Override
     public void setIsAuxiliary() {
       this.isOnAuxiliaryPort = true;
+    }
+  }
+
+  /** A Netty thread factory that remembers its threads. */
+  private static final class TrackingThreadFactory
+      extends DefaultThreadFactory {
+    private final Set<Thread> threads = ConcurrentHashMap.newKeySet();
+
+    TrackingThreadFactory(String poolName) {
+      super(poolName, true);
+    }
+
+    @Override
+    protected Thread newThread(Runnable r, String name) {
+      Thread t = super.newThread(r, name);
+      threads.add(t);
+      return t;
+    }
+
+    void interruptAll() {
+      for (Thread t : threads) {
+        t.interrupt();
+      }
     }
   }
 
@@ -2046,8 +2079,11 @@ public abstract class Server {
       try {
         count = c.process(buf);
       } catch (InterruptedException ie) {
-        LOG.info("{}: readAndProcess caught InterruptedException",
-            Thread.currentThread().getName(), ie);
+        // expected when doStop() interrupts a loop blocked on a full queue
+        if (running) {
+          LOG.info("{}: readAndProcess caught InterruptedException",
+              Thread.currentThread().getName(), ie);
+        }
         Thread.currentThread().interrupt();
         count = -1;
       } catch (Exception e) {

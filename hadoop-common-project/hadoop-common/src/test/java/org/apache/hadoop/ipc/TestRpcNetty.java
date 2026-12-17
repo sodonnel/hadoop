@@ -31,6 +31,7 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Random;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -45,6 +46,8 @@ import org.apache.hadoop.test.GenericTestUtils;
 import org.apache.hadoop.thirdparty.protobuf.ServiceException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Tests for the PROTOTYPE Netty RPC listener (HADOOP-15977), in plaintext.
@@ -52,6 +55,8 @@ import org.junit.jupiter.api.Timeout;
  */
 @Timeout(value = 120, unit = TimeUnit.SECONDS)
 public class TestRpcNetty extends TestRpcBase {
+  private static final Logger LOG =
+      LoggerFactory.getLogger(TestRpcNetty.class);
 
   /** Server and client configuration; subclasses add TLS. */
   protected Configuration newConf() {
@@ -418,6 +423,64 @@ public class TestRpcNetty extends TestRpcBase {
       }
     } finally {
       stop(server, proxy);
+    }
+  }
+
+  private static boolean isBlockedInCallQueuePut(String threadPrefix) {
+    for (Map.Entry<Thread, StackTraceElement[]> e
+        : Thread.getAllStackTraces().entrySet()) {
+      if (!e.getKey().getName().startsWith(threadPrefix)) {
+        continue;
+      }
+      for (StackTraceElement f : e.getValue()) {
+        if (f.getClassName().equals(CallQueueManager.class.getName())
+            && f.getMethodName().equals("put")) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /**
+   * An event loop blocked in callQueue.put() (full queue, busy handler)
+   * must still end when the server stops, as the NIO Reader threads do
+   * when interrupted.
+   */
+  @Test
+  public void testStopWithEventLoopBlockedOnFullCallQueue() throws Exception {
+    Configuration c = newConf();
+    c.setInt(CommonConfigurationKeys.IPC_SERVER_RPC_READ_THREADS_KEY, 1);
+    // one handler with a queue of one call
+    c.setInt(CommonConfigurationKeys.IPC_SERVER_HANDLER_QUEUE_SIZE_KEY, 1);
+    RPC.Server server = newServerBuilder(c).setNumHandlers(1).build();
+    server.start();
+    final String loop = "IPC Server netty reader on port " + server.getPort();
+    final TestRpcService proxy = getClient(localhost(server.getPort()), c);
+    ExecutorService pool = Executors.newFixedThreadPool(4);
+    try {
+      // one call in the handler, one in the queue, the rest block the loop
+      for (int i = 0; i < 4; i++) {
+        pool.submit(() -> {
+          try {
+            proxy.sleep(null, newSleepRequest(60000));
+          } catch (Exception e) {
+            // expected when the server stops
+          }
+        });
+      }
+      GenericTestUtils.waitFor(() -> isBlockedInCallQueuePut(loop),
+          50, 20000);
+      long start = System.nanoTime();
+      server.stop();
+      GenericTestUtils.waitFor(() -> countThreadsNamed(loop) == 0,
+          100, 15000);
+      LOG.info("Netty threads ended {} ms after stop() began",
+          TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start));
+    } finally {
+      pool.shutdownNow();
+      RPC.stopProxy(proxy);
+      server.stop();
     }
   }
 
