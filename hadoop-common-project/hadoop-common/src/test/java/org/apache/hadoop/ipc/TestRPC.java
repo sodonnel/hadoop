@@ -844,7 +844,7 @@ public class TestRPC extends TestRpcBase {
   public void testStopsAllThreads() throws IOException, InterruptedException {
     Server server;
 
-    int threadsBefore = countThreads("Server$Listener$Reader");
+    int threadsBefore = countThreads("Server$NioListener$Reader");
     assertEquals(0, threadsBefore,
         "Expect no Reader threads running before test");
 
@@ -857,17 +857,17 @@ public class TestRPC extends TestRpcBase {
       do {
         totalSleepTime += 10;
         Thread.sleep(10);
-        threadsRunning = countThreads("Server$Listener$Reader");
+        threadsRunning = countThreads("Server$NioListener$Reader");
       } while (threadsRunning == 0 && totalSleepTime < 5000);
 
       // Validate that at least one thread started (we didn't timeout)
-      threadsRunning = countThreads("Server$Listener$Reader");
+      threadsRunning = countThreads("Server$NioListener$Reader");
       assertTrue(threadsRunning > 0);
     } finally {
       server.stop();
     }
 
-    int threadsAfter = countThreads("Server$Listener$Reader");
+    int threadsAfter = countThreads("Server$NioListener$Reader");
     assertEquals(0, threadsAfter,
         "Expect no Reader threads left running after test");
   }

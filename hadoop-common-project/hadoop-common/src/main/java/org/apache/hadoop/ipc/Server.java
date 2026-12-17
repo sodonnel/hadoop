@@ -1305,7 +1305,7 @@ public abstract class Server {
 
     @Override
     boolean isOpen() {
-      return connection.channel.isOpen();
+      return connection.isOpen();
     }
 
     void setResponseFields(Writable returnValue,
@@ -1336,7 +1336,7 @@ public abstract class Server {
 
     @Override
     public Void run() throws Exception {
-      if (!connection.channel.isOpen()) {
+      if (!connection.isOpen()) {
         Server.LOG.info(Thread.currentThread().getName() + ": skipped " + this);
         return null;
       }
@@ -1511,7 +1511,27 @@ public abstract class Server {
   }
 
   /** Listens on the socket. Creates jobs for the handler threads*/
-  private class Listener extends Thread {
+  /**
+   * The accepting side of one RPC port: it binds the port, accepts
+   * connections and feeds their bytes to {@link Connection#readAndProcess()}.
+   * The server's processing (call queue, handlers, responses) is the same
+   * whichever implementation is used.
+   */
+  private interface Listener {
+    void start();
+    void interrupt();
+    void doStop();
+    InetSocketAddress getAddress();
+    void setIsAuxiliary();
+  }
+
+  /** Creates the listener for a port. */
+  private Listener createListener(int port) throws IOException {
+    return new NioListener(port);
+  }
+
+  /** Listener using a java.nio selector and a pool of reader threads. */
+  private class NioListener extends Thread implements Listener {
     
     private ServerSocketChannel acceptChannel = null; //the accept channel
     private Selector selector = null; //the selector that we use for the server
@@ -1527,7 +1547,7 @@ public abstract class Server {
         CommonConfigurationKeysPublic.IPC_SERVER_REUSEADDR_DEFAULT);
     private boolean isOnAuxiliaryPort;
 
-    Listener(int port) throws IOException {
+    NioListener(int port) throws IOException {
       address = new InetSocketAddress(bindAddress, port);
       // Create a new server socket and set to non blocking mode
       acceptChannel = ServerSocketChannel.open();
@@ -1556,19 +1576,20 @@ public abstract class Server {
       this.isOnAuxiliaryPort = false;
     }
 
-    void setIsAuxiliary() {
+    @Override
+    public void setIsAuxiliary() {
       this.isOnAuxiliaryPort = true;
     }
     
     private class Reader extends Thread {
-      final private BlockingQueue<Connection> pendingConnections;
+      final private BlockingQueue<NioConnection> pendingConnections;
       private final Selector readSelector;
 
       Reader(String name) throws IOException {
         super(name);
 
         this.pendingConnections =
-            new LinkedBlockingQueue<Connection>(readerPendingConnectionQueue);
+            new LinkedBlockingQueue<NioConnection>(readerPendingConnectionQueue);
         this.readSelector = Selector.open();
       }
       
@@ -1594,7 +1615,7 @@ public abstract class Server {
             // unbridled acceptance of connections that starves the select
             int size = pendingConnections.size();
             for (int i=size; i>0; i--) {
-              Connection conn = pendingConnections.take();
+              NioConnection conn = pendingConnections.take();
               conn.channel.register(readSelector, SelectionKey.OP_READ, conn);
             }
             readSelector.select();
@@ -1634,7 +1655,8 @@ public abstract class Server {
        * so the connection must be queued.  The reader will drain the queue
        * and update its readSelector before performing the next select
        */
-      public void addConnection(Connection conn) throws InterruptedException {
+      public void addConnection(NioConnection conn)
+          throws InterruptedException {
         pendingConnections.put(conn);
         readSelector.wakeup();
       }
@@ -1712,7 +1734,8 @@ public abstract class Server {
       }
     }
 
-    InetSocketAddress getAddress() {
+    @Override
+    public InetSocketAddress getAddress() {
       return (InetSocketAddress)acceptChannel.socket().getLocalSocketAddress();
     }
     
@@ -1726,10 +1749,10 @@ public abstract class Server {
         channel.socket().setKeepAlive(true);
         
         Reader reader = getReader();
-        Connection c = connectionManager.register(channel,
+        NioConnection c = new NioConnection(channel, Time.now(),
             this.listenPort, this.isOnAuxiliaryPort);
         // If the connectionManager can't take it, close the connection.
-        if (c == null) {
+        if (!connectionManager.register(c)) {
           if (channel.isOpen()) {
             IOUtils.cleanupWithLogger(LOG, channel);
           }
@@ -1773,7 +1796,8 @@ public abstract class Server {
       }
     }   
 
-    synchronized void doStop() {
+    @Override
+    public synchronized void doStop() {
       if (selector != null) {
         selector.wakeup();
         Thread.yield();
@@ -1875,7 +1899,7 @@ public abstract class Server {
             while (iter.hasNext()) {
               SelectionKey key = iter.next();
               RpcCall call = (RpcCall)key.attachment();
-              if (call != null && key.channel() == call.connection.channel) { 
+              if (call != null && key.channel() == nioChannel(call)) {
                 calls.add(call);
               }
             }
@@ -1903,7 +1927,7 @@ public abstract class Server {
       if (call == null) {
         return;
       }
-      if (key.channel() != call.connection.channel) {
+      if (key.channel() != nioChannel(call)) {
         throw new IOException("doAsyncWrite: bad channel");
       }
 
@@ -1927,6 +1951,11 @@ public abstract class Server {
     // Remove calls that have been pending in the responseQueue 
     // for a long time.
     //
+    /** The Responder only handles calls on NIO connections. */
+    private SocketChannel nioChannel(RpcCall call) {
+      return ((NioConnection) call.connection).channel;
+    }
+
     private void doPurge(RpcCall call, long now) {
       LinkedList<RpcCall> responseQueue = call.connection.responseQueue;
       synchronized (responseQueue) {
@@ -1964,7 +1993,7 @@ public abstract class Server {
           // Extract the first call
           //
           call = responseQueue.removeFirst();
-          SocketChannel channel = call.connection.channel;
+          SocketChannel channel = nioChannel(call);
 
           LOG.debug("{}: responding to {}.", Thread.currentThread().getName(), call);
           //
@@ -2108,12 +2137,16 @@ public abstract class Server {
   }
 
   /** Reads calls from a connection and queues them for handling. */
-  public class Connection {
+  /**
+   * One client connection: the RPC protocol state (connection header, SASL,
+   * request framing and responses). The transport underneath is supplied by
+   * a subclass.
+   */
+  public abstract class Connection {
     private boolean connectionHeaderRead = false; // connection  header is read?
     private boolean connectionContextRead = false; //if connection context that
                                             //follows connection header is read
 
-    private SocketChannel channel;
     private ByteBuffer data;
     private final ByteBuffer dataLengthBuffer;
     private LinkedList<RpcCall> responseQueue;
@@ -2121,7 +2154,6 @@ public abstract class Server {
     private AtomicInteger rpcCount = new AtomicInteger();
     private long lastContact;
     private int dataLength;
-    private Socket socket;
 
     // Cache the remote host & port info so that even if the socket is 
     // disconnected, we can say where it used to connect to.
@@ -2164,9 +2196,8 @@ public abstract class Server {
     private boolean sentNegotiate = false;
     private boolean useWrap = false;
     
-    public Connection(SocketChannel channel, long lastContact,
+    Connection(InetAddress addr, int remotePort, long lastContact,
         int ingressPort, boolean isOnAuxiliaryPort) {
-      this.channel = channel;
       this.lastContact = lastContact;
       this.data = null;
       
@@ -2175,8 +2206,7 @@ public abstract class Server {
       this.dataLengthBuffer = ByteBuffer.allocate(4);
       this.unwrappedData = null;
       this.unwrappedDataLengthBuffer = ByteBuffer.allocate(4);
-      this.socket = channel.socket();
-      this.addr = socket.getInetAddress();
+      this.addr = addr;
       this.ingressPort = ingressPort;
       this.isOnAuxiliaryPort = isOnAuxiliaryPort;
       if (addr == null) {
@@ -2185,17 +2215,27 @@ public abstract class Server {
         // host IP address
         this.hostAddress = addr.getHostAddress();
       }
-      this.remotePort = socket.getPort();
+      this.remotePort = remotePort;
       this.responseQueue = new LinkedList<RpcCall>();
-      if (socketSendBufferSize != 0) {
-        try {
-          socket.setSendBufferSize(socketSendBufferSize);
-        } catch (IOException e) {
-          LOG.warn("Connection: unable to set socket send buffer size to " +
-                   socketSendBufferSize);
-        }
-      }
-    }   
+    }
+
+    /**
+     * @return the channel that {@link #readAndProcess()} reads request bytes
+     * from. Reads must not block: they return 0 when no data is available.
+     */
+    abstract ReadableByteChannel getReadChannel();
+
+    /** @return true while the transport is open. */
+    abstract boolean isOpen();
+
+    /**
+     * Send a response. Calls arrive in the order responses must be sent;
+     * SASL wrapping, if used, must be applied in that same order.
+     */
+    abstract void doRespond(RpcCall call) throws IOException;
+
+    /** Close the transport. Called with this connection's lock held. */
+    abstract void closeTransport();
 
     @Override
     public String toString() {
@@ -2587,7 +2627,7 @@ public abstract class Server {
         // dataLengthBuffer is used to read "hrpc" or the rpc-packet length
         int count = -1;
         if (dataLengthBuffer.remaining() > 0) {
-          count = channelRead(channel, dataLengthBuffer);       
+          count = channelRead(getReadChannel(), dataLengthBuffer);
           if (count < 0 || dataLengthBuffer.remaining() > 0) 
             return count;
         }
@@ -2599,7 +2639,7 @@ public abstract class Server {
             // for the bytes that follow "hrpc", in the connection header
             connectionHeaderBuf = ByteBuffer.allocate(HEADER_LEN_AFTER_HRPC_PART);
           }
-          count = channelRead(channel, connectionHeaderBuf);
+          count = channelRead(getReadChannel(), connectionHeaderBuf);
           if (count < 0 || connectionHeaderBuf.remaining() > 0) {
             return count;
           }
@@ -2651,7 +2691,7 @@ public abstract class Server {
           data = ByteBuffer.allocate(dataLength);
         }
         // Now read the RPC packet
-        count = channelRead(channel, data);
+        count = channelRead(getReadChannel(), data);
         
         if (data.remaining() == 0) {
           dataLengthBuffer.clear(); // to read length of future rpc packets
@@ -3197,7 +3237,7 @@ public abstract class Server {
     // must invoke call.sendResponse to allow lifecycle management of
     // external, postponed, deferred calls, etc.
     private void sendResponse(RpcCall call) throws IOException {
-      responder.doRespond(call);
+      doRespond(call);
     }
 
     /**
@@ -3219,6 +3259,51 @@ public abstract class Server {
     private synchronized void close() {
       disposeSasl();
       data = null;
+      closeTransport();
+    }
+  }
+
+  /**
+   * A connection on a non-blocking SocketChannel, read by a
+   * {@link NioListener} Reader thread and written by the {@link Responder}.
+   */
+  private class NioConnection extends Connection {
+    private final SocketChannel channel;
+    private final Socket socket;
+
+    NioConnection(SocketChannel channel, long lastContact, int ingressPort,
+        boolean isOnAuxiliaryPort) {
+      super(channel.socket().getInetAddress(), channel.socket().getPort(),
+          lastContact, ingressPort, isOnAuxiliaryPort);
+      this.channel = channel;
+      this.socket = channel.socket();
+      if (socketSendBufferSize != 0) {
+        try {
+          socket.setSendBufferSize(socketSendBufferSize);
+        } catch (IOException e) {
+          LOG.warn("Connection: unable to set socket send buffer size to " +
+                   socketSendBufferSize);
+        }
+      }
+    }
+
+    @Override
+    ReadableByteChannel getReadChannel() {
+      return channel;
+    }
+
+    @Override
+    boolean isOpen() {
+      return channel.isOpen();
+    }
+
+    @Override
+    void doRespond(RpcCall call) throws IOException {
+      responder.doRespond(call);
+    }
+
+    @Override
+    void closeTransport() {
       if (!channel.isOpen())
         return;
       try {socket.shutdownOutput();} catch(Exception e) {
@@ -3499,7 +3584,7 @@ public abstract class Server {
     this.negotiateResponse = buildNegotiateResponse(enabledAuthMethods);
     
     // Start the listener here and let it bind to the port
-    listener = new Listener(port);
+    listener = createListener(port);
     // set the server port to the default listener port.
     this.port = listener.getAddress().getPort();
     connectionManager = new ConnectionManager();
@@ -3578,7 +3663,7 @@ public abstract class Server {
       throw new IOException(
           "There is already a listener binding to: " + auxiliaryPort);
     }
-    Listener newListener = new Listener(auxiliaryPort);
+    Listener newListener = createListener(auxiliaryPort);
     newListener.setIsAuxiliary();
 
     // in the case of port = 0, the listener would be on a != 0 port.
@@ -4240,17 +4325,19 @@ public abstract class Server {
       return connections.toArray(new Connection[0]);
     }
 
-    Connection register(SocketChannel channel, int ingressPort,
-        boolean isOnAuxiliaryPort) {
+    /**
+     * Track a new connection.
+     * @return false if the server is at its connection limit, in which case
+     *         the caller must close the transport.
+     */
+    boolean register(Connection connection) {
       if (isFull()) {
-        return null;
+        return false;
       }
-      Connection connection = new Connection(channel, Time.now(),
-          ingressPort, isOnAuxiliaryPort);
       add(connection);
       LOG.debug("Server connection from {}; # active connections: {}; # queued calls: {}.",
           connection, size(), callQueue.size());
-      return connection;
+      return true;
     }
     
     boolean close(Connection connection) {
