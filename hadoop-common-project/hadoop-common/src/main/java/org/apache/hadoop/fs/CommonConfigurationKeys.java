@@ -79,6 +79,41 @@ public class CommonConfigurationKeys extends CommonConfigurationKeysPublic {
   public static final String IPC_SERVER_NETTY_ENABLED_KEY =
       "ipc.server.netty.enabled";
   public static final boolean IPC_SERVER_NETTY_ENABLED_DEFAULT = false;
+
+  /**
+   * Whether the RPC server's main listener port requires TLS. A TLS port is
+   * always served by the Netty listener. Keystores are read from the file
+   * named by hadoop.ssl.server.conf (ssl-server.xml).
+   * PROTOTYPE (HADOOP-15977).
+   */
+  public static final String IPC_SERVER_TLS_ENABLED_KEY =
+      "ipc.server.tls.enabled";
+  public static final boolean IPC_SERVER_TLS_ENABLED_DEFAULT = false;
+  /**
+   * Whether the RPC server's auxiliary listener ports require TLS. Allows a
+   * TLS port to run alongside the existing plaintext port during rollout.
+   * PROTOTYPE (HADOOP-15977).
+   */
+  public static final String IPC_SERVER_TLS_AUXILIARY_ENABLED_KEY =
+      "ipc.server.tls.auxiliary-ports.enabled";
+  public static final boolean IPC_SERVER_TLS_AUXILIARY_ENABLED_DEFAULT = false;
+  /**
+   * Whether RPC clients connect using TLS. Keystores and truststores are read
+   * from the file named by hadoop.ssl.client.conf (ssl-client.xml).
+   * PROTOTYPE (HADOOP-15977).
+   */
+  public static final String IPC_CLIENT_TLS_ENABLED_KEY =
+      "ipc.client.tls.enabled";
+  public static final boolean IPC_CLIENT_TLS_ENABLED_DEFAULT = false;
+  /**
+   * Whether RPC clients check that the server certificate matches the host
+   * name they connected to. Disabling this allows man-in-the-middle attacks.
+   * PROTOTYPE (HADOOP-15977).
+   */
+  public static final String IPC_CLIENT_TLS_HOSTNAME_VERIFICATION_KEY =
+      "ipc.client.tls.hostname-verification.enabled";
+  public static final boolean IPC_CLIENT_TLS_HOSTNAME_VERIFICATION_DEFAULT =
+      true;
   
   /** Number of pending connections that may be queued per socket reader */
   public static final String IPC_SERVER_RPC_READ_CONNECTION_QUEUE_SIZE_KEY =

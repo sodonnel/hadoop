@@ -2758,6 +2758,46 @@ are idle beyond the keepalive window.
 </property>
 
 <property>
+  <name>ipc.server.tls.enabled</name>
+  <value>false</value>
+  <description>
+    PROTOTYPE. If true, the RPC server's main port accepts only TLS
+    connections. Key material is read from the file named by
+    hadoop.ssl.server.conf. With TLS on, hadoop.rpc.protection can be set to
+    authentication, since TLS provides encryption and integrity.
+    A TLS port is always served by the Netty listener.
+  </description>
+</property>
+
+<property>
+  <name>ipc.server.tls.auxiliary-ports.enabled</name>
+  <value>false</value>
+  <description>
+    PROTOTYPE. If true, the RPC server's auxiliary ports accept only TLS
+    connections, so a TLS port can run alongside the plaintext main port.
+  </description>
+</property>
+
+<property>
+  <name>ipc.client.tls.enabled</name>
+  <value>false</value>
+  <description>
+    PROTOTYPE. If true, RPC clients connect using TLS. Key and trust material
+    is read from the file named by hadoop.ssl.client.conf.
+  </description>
+</property>
+
+<property>
+  <name>ipc.client.tls.hostname-verification.enabled</name>
+  <value>true</value>
+  <description>
+    PROTOTYPE. If true, RPC clients check that the server's certificate
+    matches the host name they connected to. Turning this off allows
+    man-in-the-middle attacks and should only be done for testing.
+  </description>
+</property>
+
+<property>
   <name>ipc.maximum.data.length</name>
   <value>134217728</value>
   <description>This indicates the maximum IPC message length (bytes) that can be

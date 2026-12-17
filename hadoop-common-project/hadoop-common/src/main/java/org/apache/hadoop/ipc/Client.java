@@ -50,6 +50,7 @@ import org.apache.hadoop.security.SaslRpcClient;
 import org.apache.hadoop.security.SaslRpcServer.AuthMethod;
 import org.apache.hadoop.security.SecurityUtil;
 import org.apache.hadoop.security.UserGroupInformation;
+import org.apache.hadoop.security.ssl.SSLFactory;
 import org.apache.hadoop.util.ProtoUtil;
 import org.apache.hadoop.util.StringUtils;
 import org.apache.hadoop.util.Time;
@@ -60,11 +61,14 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import javax.net.SocketFactory;
+import javax.net.ssl.SSLParameters;
+import javax.net.ssl.SSLSocket;
 import javax.security.sasl.Sasl;
 import javax.security.sasl.SaslException;
 import java.io.*;
 import java.net.*;
 import java.nio.ByteBuffer;
+import java.security.GeneralSecurityException;
 import java.security.PrivilegedExceptionAction;
 import java.util.*;
 import java.util.Map.Entry;
@@ -195,6 +199,10 @@ public class Client implements AutoCloseable {
   final private Configuration conf;
 
   private SocketFactory socketFactory;           // how to create sockets
+  // PROTOTYPE (HADOOP-15977): created on first TLS connection, shared by all
+  // TLS connections of this client and destroyed when the client stops.
+  private final Object tlsLock = new Object();
+  private SSLFactory tlsFactory;
   private final AtomicInteger refCount = new AtomicInteger(1);
 
   private final int connectionTimeout;
@@ -803,6 +811,39 @@ public class Client implements AutoCloseable {
     }
 
     
+    /**
+     * Replaces the connected socket with a TLS socket layered over it and
+     * completes the TLS handshake. The JDK implements the protocol; the
+     * protocols and key material come from the configured ssl-client.xml.
+     * The handshake is bounded by the socket's read timeout.
+     * PROTOTYPE (HADOOP-15977).
+     */
+    private void upgradeToTls() throws IOException {
+      SSLFactory factory = getTlsFactory(remoteId.conf);
+      String host = remoteId.getTlsPeerHost();
+      SSLSocket tlsSocket;
+      try {
+        tlsSocket = (SSLSocket) factory.createSSLSocketFactory()
+            .createSocket(socket, host, server.getPort(), true);
+        // SSLFactory applies its configured protocols to engines, not to
+        // sockets, so copy them from a client-mode engine.
+        SSLParameters params = factory.createSSLEngine().getSSLParameters();
+        if (remoteId.getTlsHostnameVerification()) {
+          // Check the server certificate against the host we connected to.
+          params.setEndpointIdentificationAlgorithm("HTTPS");
+        }
+        tlsSocket.setSSLParameters(params);
+      } catch (GeneralSecurityException e) {
+        throw new IOException("Unable to create TLS socket to " + server, e);
+      }
+      // Closing the TLS socket closes the plain socket underneath.
+      socket = tlsSocket;
+      tlsSocket.startHandshake();
+      LOG.debug("TLS connection to {} established with {} / {}", server,
+          tlsSocket.getSession().getProtocol(),
+          tlsSocket.getSession().getCipherSuite());
+    }
+
     /** Connect to the server and set up the I/O streams. It then sends
      * a header to the server and starts
      * the connection thread that waits for responses.
@@ -833,6 +874,11 @@ public class Client implements AutoCloseable {
         Random rand = null;
         while (true) {
           setupConnection(ticket);
+          if (remoteId.getUseTls()) {
+            // Not retried by setupConnection: certificate or protocol
+            // errors will not go away by reconnecting.
+            upgradeToTls();
+          }
           ipcStreams = new IpcStreams(socket, maxResponseLength);
           writeConnectionHeader(ipcStreams);
           if (authProtocol == AuthProtocol.SASL) {
@@ -1415,6 +1461,21 @@ public class Client implements AutoCloseable {
     return socketFactory;
   }
 
+  private SSLFactory getTlsFactory(Configuration tlsConf) throws IOException {
+    synchronized (tlsLock) {
+      if (tlsFactory == null) {
+        SSLFactory factory = new SSLFactory(SSLFactory.Mode.CLIENT, tlsConf);
+        try {
+          factory.init();
+        } catch (GeneralSecurityException e) {
+          throw new IOException("Unable to initialize RPC client TLS", e);
+        }
+        tlsFactory = factory;
+      }
+      return tlsFactory;
+    }
+  }
+
   /** Stop all threads related to this client.  No further calls may be made
    * using this client. */
   public void stop() {
@@ -1445,6 +1506,12 @@ public class Client implements AutoCloseable {
               "Interrupted while waiting on all connections to be closed.");
           Thread.currentThread().interrupt();
         }
+      }
+    }
+    synchronized (tlsLock) {
+      if (tlsFactory != null) {
+        tlsFactory.destroy();
+        tlsFactory = null;
       }
     }
   }
@@ -1702,6 +1769,13 @@ public class Client implements AutoCloseable {
     private final boolean tcpLowLatency; // if T then use low-delay QoS
     private final boolean doPing; //do we need to send ping message
     private final int pingInterval; // how often sends ping to the server in msecs
+    private final boolean useTls; // PROTOTYPE (HADOOP-15977)
+    private final boolean tlsHostnameVerification;
+    // The server host exactly as the caller gave it, captured before anything
+    // calls getHostName(): for an IP literal that does a reverse DNS lookup
+    // and caches the answer, and the certificate must not be checked against
+    // a name that came from reverse DNS.
+    private final String tlsPeerHost;
     private String saslQop; // here for testing
     private final Configuration conf; // used to get the expected kerberos principal name
 
@@ -1710,6 +1784,7 @@ public class Client implements AutoCloseable {
                  RetryPolicy connectionRetryPolicy, Configuration conf) {
       this.protocol = protocol;
       this.address = address;
+      this.tlsPeerHost = address.getHostString();
       this.ticket = ticket;
       this.rpcTimeout = rpcTimeout;
       this.connectionRetryPolicy = connectionRetryPolicy;
@@ -1734,6 +1809,12 @@ public class Client implements AutoCloseable {
           CommonConfigurationKeys.IPC_CLIENT_PING_KEY,
           CommonConfigurationKeys.IPC_CLIENT_PING_DEFAULT);
       this.pingInterval = (doPing ? Client.getPingInterval(conf) : 0);
+      this.useTls = conf.getBoolean(
+          CommonConfigurationKeys.IPC_CLIENT_TLS_ENABLED_KEY,
+          CommonConfigurationKeys.IPC_CLIENT_TLS_ENABLED_DEFAULT);
+      this.tlsHostnameVerification = conf.getBoolean(
+          CommonConfigurationKeys.IPC_CLIENT_TLS_HOSTNAME_VERIFICATION_KEY,
+          CommonConfigurationKeys.IPC_CLIENT_TLS_HOSTNAME_VERIFICATION_DEFAULT);
       this.conf = conf;
     }
     
@@ -1795,6 +1876,18 @@ public class Client implements AutoCloseable {
     /** use low-latency QoS bits over TCP */
     boolean getTcpLowLatency() {
       return tcpLowLatency;
+    }
+
+    boolean getUseTls() {
+      return useTls;
+    }
+
+    boolean getTlsHostnameVerification() {
+      return tlsHostnameVerification;
+    }
+
+    String getTlsPeerHost() {
+      return tlsPeerHost;
     }
 
     boolean getDoPing() {
@@ -1864,6 +1957,8 @@ public class Client implements AutoCloseable {
             && isEqual(this.protocol, that.protocol)
             && this.rpcTimeout == that.rpcTimeout
             && this.tcpNoDelay == that.tcpNoDelay
+            && this.useTls == that.useTls
+            && this.tlsHostnameVerification == that.tlsHostnameVerification
             && isEqual(this.ticket, that.ticket);
       }
       return false;
@@ -1883,6 +1978,8 @@ public class Client implements AutoCloseable {
       result = PRIME * result + ((protocol == null) ? 0 : protocol.hashCode());
       result = PRIME * result + rpcTimeout;
       result = PRIME * result + (tcpNoDelay ? 1231 : 1237);
+      result = PRIME * result + (useTls ? 1231 : 1237);
+      result = PRIME * result + (tlsHostnameVerification ? 1231 : 1237);
       result = PRIME * result + ((ticket == null) ? 0 : ticket.hashCode());
       return result;
     }

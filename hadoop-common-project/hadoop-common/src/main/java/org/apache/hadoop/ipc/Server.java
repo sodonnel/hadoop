@@ -30,6 +30,7 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.security.GeneralSecurityException;
 import java.lang.reflect.UndeclaredThrowableException;
 import java.net.BindException;
 import java.net.InetAddress;
@@ -90,6 +91,7 @@ import io.netty.channel.EventLoopGroup;
 import io.netty.channel.ServerChannel;
 import io.netty.channel.nio.NioEventLoopGroup;
 import io.netty.channel.socket.nio.NioServerSocketChannel;
+import io.netty.handler.ssl.SslHandler;
 import io.netty.util.concurrent.DefaultThreadFactory;
 
 import org.apache.hadoop.classification.InterfaceAudience;
@@ -134,6 +136,7 @@ import org.apache.hadoop.security.authorize.AuthorizationException;
 import org.apache.hadoop.security.authorize.PolicyProvider;
 import org.apache.hadoop.security.authorize.ProxyUsers;
 import org.apache.hadoop.security.authorize.ServiceAuthorizationManager;
+import org.apache.hadoop.security.ssl.SSLFactory;
 import org.apache.hadoop.security.token.SecretManager;
 import org.apache.hadoop.security.token.SecretManager.InvalidToken;
 import org.apache.hadoop.security.token.TokenIdentifier;
@@ -510,6 +513,11 @@ public abstract class Server {
   private int socketSendBufferSize;
   private final int maxDataLength;
   private final boolean tcpNoDelay; // if T then disable Nagle's Algorithm
+  // PROTOTYPE (HADOOP-15977): TLS on the main and auxiliary ports.
+  private boolean tlsOnMainPort;
+  private boolean tlsOnAuxiliaryPorts;
+  /** Server-mode factory for TLS engines; null when no port uses TLS. */
+  private SSLFactory tlsFactory;
 
   volatile private boolean running = true;         // true while server runs
   private CallQueueManager<Call> callQueue;
@@ -1538,11 +1546,17 @@ public abstract class Server {
     void setIsAuxiliary();
   }
 
-  /** Creates the listener for a port. */
-  private Listener createListener(int port) throws IOException {
+  /**
+   * Creates the listener for a port. A TLS port always uses the Netty
+   * listener; otherwise ipc.server.netty.enabled chooses.
+   */
+  private Listener createListener(int port, boolean tls) throws IOException {
+    if (tls) {
+      return new NettyListener(port, tlsFactory);
+    }
     if (conf.getBoolean(CommonConfigurationKeys.IPC_SERVER_NETTY_ENABLED_KEY,
         CommonConfigurationKeys.IPC_SERVER_NETTY_ENABLED_DEFAULT)) {
-      return new NettyListener(port);
+      return new NettyListener(port, null);
     }
     return new NioListener(port);
   }
@@ -1858,8 +1872,11 @@ public abstract class Server {
     private final io.netty.channel.Channel serverChannel;
     private final int listenPort;
     private volatile boolean isOnAuxiliaryPort;
+    /** Creates a TLS engine per connection; null for plaintext. */
+    private final SSLFactory sslFactory;
 
-    NettyListener(int port) throws IOException {
+    NettyListener(int port, SSLFactory sslFactory) throws IOException {
+      this.sslFactory = sslFactory;
       InetSocketAddress address = new InetSocketAddress(bindAddress, port);
       int backlogLength = conf.getInt(
           CommonConfigurationKeysPublic.IPC_SERVER_LISTEN_QUEUE_SIZE_KEY,
@@ -1891,7 +1908,8 @@ public abstract class Server {
             .childOption(ChannelOption.SO_KEEPALIVE, true)
             .childHandler(new ChannelInitializer<io.netty.channel.Channel>() {
               @Override
-              protected void initChannel(io.netty.channel.Channel ch) {
+              protected void initChannel(io.netty.channel.Channel ch)
+                  throws Exception {
                 initConnectionPipeline(ch);
               }
             });
@@ -1911,11 +1929,18 @@ public abstract class Server {
       }
       acceptGroup = accept;
       ioGroup = io;
-      LOG.info("Listener (Netty) at {}:{}", bindAddress, listenPort);
+      LOG.info("Listener (Netty{}) at {}:{}", sslFactory != null ? ", TLS" : "",
+          bindAddress, listenPort);
     }
 
     /** Set up the pipeline for an accepted connection. */
-    void initConnectionPipeline(io.netty.channel.Channel ch) {
+    void initConnectionPipeline(io.netty.channel.Channel ch)
+        throws IOException, GeneralSecurityException {
+      if (sslFactory != null) {
+        // The engine's protocols, cipher suites and client-auth setting come
+        // from ssl-server.xml via SSLFactory. All TLS work is the JDK's.
+        ch.pipeline().addLast("tls", new SslHandler(sslFactory.createSSLEngine()));
+      }
       ch.pipeline().addLast(
           new NettyRpcHandler(listenPort, isOnAuxiliaryPort));
     }
@@ -2022,8 +2047,12 @@ public abstract class Server {
 
     @Override
     public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
-      LOG.debug("{}: exception on connection {}",
-          Thread.currentThread().getName(), connection, cause);
+      // Like a failed read on the NIO path: one line at INFO, detail at DEBUG.
+      LOG.info("{}: closing connection {} after exception: {}",
+          Thread.currentThread().getName(),
+          connection != null ? connection : ctx.channel().remoteAddress(),
+          cause.toString());
+      LOG.debug("Exception detail", cause);
       ctx.close();
     }
   }
@@ -3898,8 +3927,23 @@ public abstract class Server {
     this.enabledAuthMethods = getAuthMethods(secretManager, conf);
     this.negotiateResponse = buildNegotiateResponse(enabledAuthMethods);
     
+    this.tlsOnMainPort = conf.getBoolean(
+        CommonConfigurationKeys.IPC_SERVER_TLS_ENABLED_KEY,
+        CommonConfigurationKeys.IPC_SERVER_TLS_ENABLED_DEFAULT);
+    this.tlsOnAuxiliaryPorts = conf.getBoolean(
+        CommonConfigurationKeys.IPC_SERVER_TLS_AUXILIARY_ENABLED_KEY,
+        CommonConfigurationKeys.IPC_SERVER_TLS_AUXILIARY_ENABLED_DEFAULT);
+    if (tlsOnMainPort || tlsOnAuxiliaryPorts) {
+      tlsFactory = new SSLFactory(SSLFactory.Mode.SERVER, conf);
+      try {
+        tlsFactory.init();
+      } catch (GeneralSecurityException e) {
+        throw new IOException("Failed to initialize RPC server TLS", e);
+      }
+    }
+
     // Start the listener here and let it bind to the port
-    listener = createListener(port);
+    listener = createListener(port, tlsOnMainPort);
     // set the server port to the default listener port.
     this.port = listener.getAddress().getPort();
     connectionManager = new ConnectionManager();
@@ -3978,7 +4022,7 @@ public abstract class Server {
       throw new IOException(
           "There is already a listener binding to: " + auxiliaryPort);
     }
-    Listener newListener = createListener(auxiliaryPort);
+    Listener newListener = createListener(auxiliaryPort, tlsOnAuxiliaryPorts);
     newListener.setIsAuxiliary();
 
     // in the case of port = 0, the listener would be on a != 0 port.
@@ -4262,6 +4306,9 @@ public abstract class Server {
     shutdownMetricsUpdaterExecutor();
     this.rpcMetrics.shutdown();
     this.rpcDetailedMetrics.shutdown();
+    if (tlsFactory != null) {
+      tlsFactory.destroy();
+    }
   }
 
   private void shutdownMetricsUpdaterExecutor() {

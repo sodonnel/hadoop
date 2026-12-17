@@ -43,9 +43,11 @@ public class SocketInputWrapper extends FilterInputStream {
   SocketInputWrapper(Socket s, InputStream is) {
     super(is);
     this.socket = s;
-    this.hasChannel = s.getChannel() != null;
-    if (hasChannel) {
-      Preconditions.checkArgument(is instanceof SocketInputStream,
+    // Decide by the stream actually in use: a TLS socket layered over a
+    // plain one reports a channel, but its stream must not be bypassed.
+    this.hasChannel = is instanceof SocketInputStream;
+    if (s.getChannel() != null && !(s instanceof javax.net.ssl.SSLSocket)) {
+      Preconditions.checkArgument(hasChannel,
           "Expected a SocketInputStream when there is a channel. " +
           "Got: %s", is);
     }
