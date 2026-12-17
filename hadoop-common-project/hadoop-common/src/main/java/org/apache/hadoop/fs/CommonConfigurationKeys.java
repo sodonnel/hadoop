@@ -70,6 +70,15 @@ public class CommonConfigurationKeys extends CommonConfigurationKeysPublic {
     "ipc.server.read.threadpool.size";
   /** Default value for IPC_SERVER_RPC_READ_THREADS_KEY */
   public static final int     IPC_SERVER_RPC_READ_THREADS_DEFAULT = 1;
+
+  /**
+   * PROTOTYPE (HADOOP-15977): serve RPC through Netty instead of the
+   * built-in NIO listener. The RPC protocol and processing are unchanged;
+   * ipc.server.read.threadpool.size sets the number of Netty event loops.
+   */
+  public static final String IPC_SERVER_NETTY_ENABLED_KEY =
+      "ipc.server.netty.enabled";
+  public static final boolean IPC_SERVER_NETTY_ENABLED_DEFAULT = false;
   
   /** Number of pending connections that may be queued per socket reader */
   public static final String IPC_SERVER_RPC_READ_CONNECTION_QUEUE_SIZE_KEY =

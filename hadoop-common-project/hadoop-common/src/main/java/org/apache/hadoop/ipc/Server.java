@@ -79,6 +79,19 @@ import javax.security.sasl.Sasl;
 import javax.security.sasl.SaslException;
 import javax.security.sasl.SaslServer;
 
+import io.netty.bootstrap.ServerBootstrap;
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelInboundHandlerAdapter;
+import io.netty.channel.ChannelInitializer;
+import io.netty.channel.ChannelOption;
+import io.netty.channel.EventLoopGroup;
+import io.netty.channel.ServerChannel;
+import io.netty.channel.nio.NioEventLoopGroup;
+import io.netty.channel.socket.nio.NioServerSocketChannel;
+import io.netty.util.concurrent.DefaultThreadFactory;
+
 import org.apache.hadoop.classification.InterfaceAudience;
 import org.apache.hadoop.classification.InterfaceAudience.Private;
 import org.apache.hadoop.classification.InterfaceAudience.Public;
@@ -1527,6 +1540,10 @@ public abstract class Server {
 
   /** Creates the listener for a port. */
   private Listener createListener(int port) throws IOException {
+    if (conf.getBoolean(CommonConfigurationKeys.IPC_SERVER_NETTY_ENABLED_KEY,
+        CommonConfigurationKeys.IPC_SERVER_NETTY_ENABLED_DEFAULT)) {
+      return new NettyListener(port);
+    }
     return new NioListener(port);
   }
 
@@ -1820,6 +1837,194 @@ public abstract class Server {
     Reader getReader() {
       currentReader = (currentReader + 1) % readers.length;
       return readers[currentReader];
+    }
+  }
+
+  /**
+   * Listener using Netty. Each event loop does the job of a Reader thread:
+   * it feeds request bytes to {@link Connection#readAndProcess()}, which is
+   * unchanged. Responses are written through the Netty channel, so the
+   * Responder thread is not used for these connections.
+   * <p>
+   * As with the Reader threads, a full call queue blocks the event loop in
+   * callQueue.put(), which stops reading on that loop's connections. That is
+   * the server's existing backpressure. Responses still drain, because
+   * handlers do not wait for their writes.
+   */
+  private class NettyListener implements Listener {
+    private final ServerSocketChannel acceptChannel;
+    private final EventLoopGroup acceptGroup;
+    private final EventLoopGroup ioGroup;
+    private final io.netty.channel.Channel serverChannel;
+    private final int listenPort;
+    private volatile boolean isOnAuxiliaryPort;
+
+    NettyListener(int port) throws IOException {
+      InetSocketAddress address = new InetSocketAddress(bindAddress, port);
+      int backlogLength = conf.getInt(
+          CommonConfigurationKeysPublic.IPC_SERVER_LISTEN_QUEUE_SIZE_KEY,
+          CommonConfigurationKeysPublic.IPC_SERVER_LISTEN_QUEUE_SIZE_DEFAULT);
+      boolean reuseAddr = conf.getBoolean(
+          CommonConfigurationKeysPublic.IPC_SERVER_REUSEADDR_KEY,
+          CommonConfigurationKeysPublic.IPC_SERVER_REUSEADDR_DEFAULT);
+      // Bind exactly as the NIO listener does (port ranges, error messages),
+      // then hand the bound channel to Netty.
+      acceptChannel = ServerSocketChannel.open();
+      EventLoopGroup accept = null;
+      EventLoopGroup io = null;
+      try {
+        acceptChannel.setOption(StandardSocketOptions.SO_REUSEADDR, reuseAddr);
+        bind(acceptChannel.socket(), address, backlogLength, conf,
+            portRangeConfig);
+        listenPort = acceptChannel.socket().getLocalPort();
+        accept = new NioEventLoopGroup(1, new DefaultThreadFactory(
+            "IPC Server netty acceptor on port " + listenPort, true));
+        io = new NioEventLoopGroup(readThreads, new DefaultThreadFactory(
+            "IPC Server netty reader on port " + listenPort, true));
+        ServerBootstrap bootstrap = new ServerBootstrap()
+            .group(accept, io)
+            .channelFactory((io.netty.channel.ChannelFactory<ServerChannel>)
+                () -> new NioServerSocketChannel(acceptChannel))
+            // accept nothing until start(), like the NIO listener
+            .option(ChannelOption.AUTO_READ, false)
+            .childOption(ChannelOption.TCP_NODELAY, tcpNoDelay)
+            .childOption(ChannelOption.SO_KEEPALIVE, true)
+            .childHandler(new ChannelInitializer<io.netty.channel.Channel>() {
+              @Override
+              protected void initChannel(io.netty.channel.Channel ch) {
+                initConnectionPipeline(ch);
+              }
+            });
+        if (socketSendBufferSize != 0) {
+          bootstrap.childOption(ChannelOption.SO_SNDBUF, socketSendBufferSize);
+        }
+        serverChannel = bootstrap.register().syncUninterruptibly().channel();
+      } catch (IOException | RuntimeException e) {
+        IOUtils.cleanupWithLogger(LOG, acceptChannel);
+        if (accept != null) {
+          accept.shutdownGracefully(0, 0, TimeUnit.SECONDS);
+        }
+        if (io != null) {
+          io.shutdownGracefully(0, 0, TimeUnit.SECONDS);
+        }
+        throw e;
+      }
+      acceptGroup = accept;
+      ioGroup = io;
+      LOG.info("Listener (Netty) at {}:{}", bindAddress, listenPort);
+    }
+
+    /** Set up the pipeline for an accepted connection. */
+    void initConnectionPipeline(io.netty.channel.Channel ch) {
+      ch.pipeline().addLast(
+          new NettyRpcHandler(listenPort, isOnAuxiliaryPort));
+    }
+
+    @Override
+    public void start() {
+      connectionManager.startIdleScan();
+      serverChannel.config().setAutoRead(true);
+    }
+
+    @Override
+    public void interrupt() {
+      // no listener thread to interrupt
+    }
+
+    @Override
+    public void doStop() {
+      serverChannel.close().awaitUninterruptibly();
+      connectionManager.stopIdleScan();
+      connectionManager.closeAll();
+      acceptGroup.shutdownGracefully(0, 2, TimeUnit.SECONDS);
+      ioGroup.shutdownGracefully(0, 2, TimeUnit.SECONDS);
+      acceptGroup.terminationFuture().awaitUninterruptibly(5, TimeUnit.SECONDS);
+      ioGroup.terminationFuture().awaitUninterruptibly(5, TimeUnit.SECONDS);
+    }
+
+    @Override
+    public InetSocketAddress getAddress() {
+      return (InetSocketAddress)acceptChannel.socket().getLocalSocketAddress();
+    }
+
+    @Override
+    public void setIsAuxiliary() {
+      this.isOnAuxiliaryPort = true;
+    }
+  }
+
+  /** Netty handler that drives one {@link NettyConnection}. */
+  private class NettyRpcHandler extends ChannelInboundHandlerAdapter {
+    private final int ingressPort;
+    private final boolean isOnAuxiliaryPort;
+    private NettyConnection connection;
+
+    NettyRpcHandler(int ingressPort, boolean isOnAuxiliaryPort) {
+      this.ingressPort = ingressPort;
+      this.isOnAuxiliaryPort = isOnAuxiliaryPort;
+    }
+
+    @Override
+    public void channelActive(ChannelHandlerContext ctx) {
+      NettyConnection c = new NettyConnection(ctx.channel(), Time.now(),
+          ingressPort, isOnAuxiliaryPort);
+      // If the connectionManager can't take it, close the connection.
+      if (!connectionManager.register(c)) {
+        connectionManager.droppedConnections.getAndIncrement();
+        ctx.close();
+        return;
+      }
+      connection = c;
+      ctx.fireChannelActive();
+    }
+
+    @Override
+    public void channelRead(ChannelHandlerContext ctx, Object msg) {
+      ByteBuf buf = (ByteBuf) msg;
+      NettyConnection c = connection;
+      if (c == null) {
+        buf.release();
+        return;
+      }
+      SERVER.set(Server.this);
+      c.setLastContact(Time.now());
+      int count;
+      try {
+        count = c.process(buf);
+      } catch (InterruptedException ie) {
+        LOG.info("{}: readAndProcess caught InterruptedException",
+            Thread.currentThread().getName(), ie);
+        Thread.currentThread().interrupt();
+        count = -1;
+      } catch (Exception e) {
+        // Any exceptions that reach here are fatal unexpected internal errors
+        // that could not be sent to the client.
+        LOG.info("{}: readAndProcess from client {} threw exception [{}]",
+            Thread.currentThread().getName(), c, e.toString(), e);
+        count = -1;
+      }
+      // setupResponse will signal the connection should be closed when a
+      // fatal response is sent.
+      if (count < 0 || c.shouldClose()) {
+        closeConnection(c);
+      } else {
+        c.setLastContact(Time.now());
+      }
+    }
+
+    @Override
+    public void channelInactive(ChannelHandlerContext ctx) {
+      if (connection != null) {
+        closeConnection(connection);
+      }
+      ctx.fireChannelInactive();
+    }
+
+    @Override
+    public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
+      LOG.debug("{}: exception on connection {}",
+          Thread.currentThread().getName(), connection, cause);
+      ctx.close();
     }
   }
 
@@ -3314,6 +3519,116 @@ public abstract class Server {
       }
       IOUtils.cleanupWithLogger(LOG, socket);
     }
+  }
+
+  /**
+   * A connection on a Netty channel. Request bytes arrive as ByteBufs on the
+   * channel's event loop and are handed to readAndProcess() through a
+   * ReadableByteChannel view; responses are written to the channel.
+   */
+  private class NettyConnection extends Connection {
+    private final io.netty.channel.Channel channel;
+    private final Object sendLock = new Object();
+    /** Bytes being processed; only touched on the event loop. */
+    private ByteBuf input;
+    private final ReadableByteChannel readChannel = new ReadableByteChannel() {
+      @Override
+      public int read(ByteBuffer dst) {
+        if (input == null || !input.isReadable()) {
+          return 0;
+        }
+        int n = Math.min(dst.remaining(), input.readableBytes());
+        int limit = dst.limit();
+        dst.limit(dst.position() + n);
+        input.readBytes(dst);
+        dst.limit(limit);
+        return n;
+      }
+
+      @Override
+      public boolean isOpen() {
+        return channel.isOpen();
+      }
+
+      @Override
+      public void close() {
+      }
+    };
+
+    NettyConnection(io.netty.channel.Channel channel, long lastContact,
+        int ingressPort, boolean isOnAuxiliaryPort) {
+      super(remoteInetAddress(channel), remotePort(channel), lastContact,
+          ingressPort, isOnAuxiliaryPort);
+      this.channel = channel;
+    }
+
+    /**
+     * Process all of buf, which may hold several requests or part of one,
+     * and release it.
+     * @return the last readAndProcess() result: negative means close.
+     */
+    int process(ByteBuf buf) throws IOException, InterruptedException {
+      input = buf;
+      try {
+        int count;
+        do {
+          count = readAndProcess();
+        } while (count >= 0 && !shouldClose() && input.isReadable());
+        return count;
+      } finally {
+        input = null;
+        buf.release();
+      }
+    }
+
+    @Override
+    ReadableByteChannel getReadChannel() {
+      return readChannel;
+    }
+
+    @Override
+    boolean isOpen() {
+      return channel.isOpen();
+    }
+
+    @Override
+    void doRespond(RpcCall call) throws IOException {
+      // Writes are queued to the event loop in the order they are issued, so
+      // wrapping and issuing under one lock keeps responses in order.
+      synchronized (sendLock) {
+        if (call.connection.useWrap) {
+          wrapWithSasl(call);
+        }
+        final int length = call.rpcResponse.remaining();
+        ByteBuf out = Unpooled.wrappedBuffer(call.rpcResponse);
+        call.rpcResponse = null;
+        channel.writeAndFlush(out).addListener(f -> {
+          call.connection.decRpcCount();
+          if (f.isSuccess()) {
+            rpcMetrics.incrSentBytes(length);
+          } else {
+            LOG.debug("{}: failed to send response for {}",
+                Thread.currentThread().getName(), call, f.cause());
+            closeConnection(this);
+          }
+        });
+      }
+    }
+
+    @Override
+    void closeTransport() {
+      channel.close();
+    }
+  }
+
+  private static InetAddress remoteInetAddress(io.netty.channel.Channel ch) {
+    InetSocketAddress a = (InetSocketAddress) ch.remoteAddress();
+    return a == null ? null : a.getAddress();
+  }
+
+  private static int remotePort(io.netty.channel.Channel ch) {
+    InetSocketAddress a = (InetSocketAddress) ch.remoteAddress();
+    return a == null ? 0 : a.getPort();
   }
 
   public void queueCall(Call call) throws IOException, InterruptedException {

@@ -2747,6 +2747,17 @@ are idle beyond the keepalive window.
 </property>
 
 <property>
+  <name>ipc.server.netty.enabled</name>
+  <value>false</value>
+  <description>
+    PROTOTYPE (HADOOP-15977). If true, RPC servers accept and read
+    connections with Netty instead of the built-in NIO listener. The RPC
+    protocol is unchanged, so clients need no change.
+    ipc.server.read.threadpool.size sets the number of Netty event loops.
+  </description>
+</property>
+
+<property>
   <name>ipc.maximum.data.length</name>
   <value>134217728</value>
   <description>This indicates the maximum IPC message length (bytes) that can be

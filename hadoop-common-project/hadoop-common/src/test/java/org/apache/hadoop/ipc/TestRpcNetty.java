@@ -1,0 +1,250 @@
+/**
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.hadoop.ipc;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.net.InetSocketAddress;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Random;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+
+import org.apache.hadoop.conf.Configuration;
+import org.apache.hadoop.fs.CommonConfigurationKeys;
+import org.apache.hadoop.fs.CommonConfigurationKeysPublic;
+import org.apache.hadoop.test.GenericTestUtils;
+import org.apache.hadoop.thirdparty.protobuf.ServiceException;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+
+/**
+ * Tests for the PROTOTYPE Netty RPC listener (HADOOP-15977), in plaintext.
+ * The client is the unchanged RPC client.
+ */
+@Timeout(value = 120, unit = TimeUnit.SECONDS)
+public class TestRpcNetty extends TestRpcBase {
+
+  /** Server and client configuration; subclasses add TLS. */
+  protected Configuration newConf() {
+    setupConf();
+    Configuration c = new Configuration(conf);
+    c.setBoolean(CommonConfigurationKeys.IPC_SERVER_NETTY_ENABLED_KEY, true);
+    // fail fast instead of retrying connection failures
+    c.setInt(CommonConfigurationKeysPublic.IPC_CLIENT_CONNECT_MAX_RETRIES_KEY,
+        0);
+    return c;
+  }
+
+  protected static InetSocketAddress localhost(int port) {
+    return new InetSocketAddress("localhost", port);
+  }
+
+  protected static String randomString(Random r, int length) {
+    StringBuilder sb = new StringBuilder(length);
+    for (int i = 0; i < length; i++) {
+      sb.append((char) ('a' + r.nextInt(26)));
+    }
+    return sb.toString();
+  }
+
+  protected static void assertEcho(TestRpcService proxy, String msg)
+      throws ServiceException {
+    assertEquals(msg, convert(proxy.echo(null, newEchoRequest(msg))));
+  }
+
+  static int countThreadsNamed(String prefix) {
+    int n = 0;
+    for (Thread t : Thread.getAllStackTraces().keySet()) {
+      if (t.isAlive() && t.getName().startsWith(prefix)) {
+        n++;
+      }
+    }
+    return n;
+  }
+
+  @Test
+  public void testEcho() throws Exception {
+    Configuration c = newConf();
+    Server server = setupTestServer(c, 2);
+    TestRpcService proxy = null;
+    try {
+      proxy = getClient(localhost(server.getPort()), c);
+      proxy.ping(null, newEmptyRequest());
+      assertEcho(proxy, "hello");
+      assertTrue(countThreadsNamed("IPC Server netty reader") > 0,
+          "expected the Netty listener to serve the call");
+    } finally {
+      stop(server, proxy);
+    }
+  }
+
+  /** With the switch off the built-in NIO listener is used. */
+  @Test
+  public void testSwitchOffUsesNioListener() throws Exception {
+    Configuration c = newConf();
+    c.setBoolean(CommonConfigurationKeys.IPC_SERVER_NETTY_ENABLED_KEY, false);
+    int nettyBefore = countThreadsNamed("IPC Server netty");
+    Server server = setupTestServer(c, 1);
+    TestRpcService proxy = null;
+    try {
+      proxy = getClient(localhost(server.getPort()), c);
+      assertEcho(proxy, "nio");
+      assertEquals(nettyBefore, countThreadsNamed("IPC Server netty"));
+      assertTrue(countThreadsNamed("Socket Reader #") > 0);
+    } finally {
+      stop(server, proxy);
+    }
+  }
+
+  /**
+   * Many threads share one connection, so one read can hold several
+   * requests, or end part way through one.
+   */
+  @Test
+  public void testPipelinedCallsOnOneConnection() throws Exception {
+    Configuration c = newConf();
+    c.setInt(CommonConfigurationKeys.IPC_SERVER_RPC_READ_THREADS_KEY, 1);
+    Server server = setupTestServer(c, 4);
+    TestRpcService proxy = null;
+    ExecutorService pool = Executors.newFixedThreadPool(16);
+    try {
+      final TestRpcService p = getClient(localhost(server.getPort()), c);
+      proxy = p;
+      List<Future<?>> futures = new ArrayList<>();
+      for (int t = 0; t < 16; t++) {
+        final long seed = t;
+        futures.add(pool.submit(() -> {
+          Random r = new Random(seed);
+          for (int i = 0; i < 200; i++) {
+            assertEcho(p, randomString(r, 1 + r.nextInt(20000)));
+          }
+          return null;
+        }));
+      }
+      for (Future<?> f : futures) {
+        f.get();
+      }
+    } finally {
+      pool.shutdownNow();
+      stop(server, proxy);
+    }
+  }
+
+  /** Large responses through a small send buffer are written in pieces. */
+  @Test
+  public void testLargeResponsesWithSmallSendBuffer() throws Exception {
+    Configuration c = newConf();
+    RPC.Server server = newServerBuilder(c).setNumHandlers(4).build();
+    server.setSocketSendBufSize(4096);
+    server.start();
+    TestRpcService proxy = null;
+    ExecutorService pool = Executors.newFixedThreadPool(8);
+    try {
+      final TestRpcService p = getClient(localhost(server.getPort()), c);
+      proxy = p;
+      List<Future<?>> futures = new ArrayList<>();
+      for (int t = 0; t < 8; t++) {
+        final long seed = t;
+        futures.add(pool.submit(() -> {
+          Random r = new Random(seed);
+          for (int i = 0; i < 5; i++) {
+            assertEcho(p, randomString(r, (1 << 20) + r.nextInt(3 << 20)));
+          }
+          return null;
+        }));
+      }
+      for (Future<?> f : futures) {
+        f.get();
+      }
+    } finally {
+      pool.shutdownNow();
+      stop(server, proxy);
+    }
+  }
+
+  /** The client pings on read timeouts while a call is slow. */
+  @Test
+  public void testSlowCallWithPings() throws Exception {
+    Configuration c = newConf();
+    c.setBoolean(CommonConfigurationKeys.IPC_CLIENT_PING_KEY, true);
+    c.setInt(CommonConfigurationKeys.IPC_PING_INTERVAL_KEY, 300);
+    Server server = setupTestServer(c, 2);
+    TestRpcService proxy = null;
+    try {
+      proxy = getClient(localhost(server.getPort()), c);
+      proxy.sleep(null, newSleepRequest(3000));
+      assertEcho(proxy, "still connected");
+    } finally {
+      stop(server, proxy);
+    }
+  }
+
+  /** ipc.server.max.connections is enforced. */
+  @Test
+  public void testMaxConnections() throws Exception {
+    Configuration c = newConf();
+    c.setInt(CommonConfigurationKeysPublic.IPC_SERVER_MAX_CONNECTIONS_KEY, 1);
+    Server server = setupTestServer(c, 1);
+    TestRpcService first = null;
+    TestRpcService second = null;
+    try {
+      first = getClient(localhost(server.getPort()), c);
+      assertEcho(first, "first");
+      // A different connection id (here, the max idle time) gets its own
+      // connection, which must be dropped.
+      Configuration c2 = new Configuration(c);
+      c2.setInt(
+          CommonConfigurationKeysPublic.IPC_CLIENT_CONNECTION_MAXIDLETIME_KEY,
+          c.getInt(
+              CommonConfigurationKeysPublic.IPC_CLIENT_CONNECTION_MAXIDLETIME_KEY,
+              10000) + 1);
+      second = getClient(localhost(server.getPort()), c2);
+      final TestRpcService p = second;
+      assertThrows(ServiceException.class,
+          () -> p.ping(null, newEmptyRequest()));
+      assertEquals(1, server.getNumOpenConnections());
+      assertEquals(1, server.getNumDroppedConnections());
+      assertEcho(first, "first still works");
+    } finally {
+      stop(server, first, second);
+    }
+  }
+
+  /** Stopping the server closes connections and ends the Netty threads. */
+  @Test
+  public void testStopReleasesThreads() throws Exception {
+    Configuration c = newConf();
+    c.setInt(CommonConfigurationKeys.IPC_SERVER_RPC_READ_THREADS_KEY, 4);
+    int before = countThreadsNamed("IPC Server netty");
+    Server server = setupTestServer(c, 1);
+    TestRpcService proxy = getClient(localhost(server.getPort()), c);
+    assertEcho(proxy, "hello");
+    assertEquals(1, server.getNumOpenConnections());
+    stop(server, proxy);
+    GenericTestUtils.waitFor(() -> countThreadsNamed("IPC Server netty") == before,
+        100, 10000);
+    assertEquals(0, server.getNumOpenConnections());
+  }
+}
