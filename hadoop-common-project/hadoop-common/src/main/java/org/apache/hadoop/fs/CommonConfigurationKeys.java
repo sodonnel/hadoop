@@ -79,6 +79,17 @@ public class CommonConfigurationKeys extends CommonConfigurationKeysPublic {
   public static final String IPC_SERVER_NETTY_ENABLED_KEY =
       "ipc.server.netty.enabled";
   public static final boolean IPC_SERVER_NETTY_ENABLED_DEFAULT = false;
+  /**
+   * PROTOTYPE (HADOOP-15977): with the Netty listener, close a connection
+   * when a response is ready while more than this many bytes of earlier
+   * responses are still queued for it, for example because the client has
+   * stopped reading. 0 means no limit, as with the NIO listener; stuck
+   * responses are then closed only by ipc.server.purge.interval.
+   */
+  public static final String IPC_SERVER_NETTY_MAX_QUEUED_RESPONSE_BYTES_KEY =
+      "ipc.server.netty.max-queued-response-bytes";
+  public static final long IPC_SERVER_NETTY_MAX_QUEUED_RESPONSE_BYTES_DEFAULT =
+      0;
 
   /**
    * Whether the RPC server's main listener port requires TLS. A TLS port is

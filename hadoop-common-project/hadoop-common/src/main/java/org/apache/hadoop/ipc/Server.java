@@ -89,9 +89,11 @@ import io.netty.channel.ChannelInitializer;
 import io.netty.channel.ChannelOption;
 import io.netty.channel.EventLoopGroup;
 import io.netty.channel.ServerChannel;
+import io.netty.channel.WriteBufferWaterMark;
 import io.netty.channel.nio.NioEventLoopGroup;
 import io.netty.channel.socket.nio.NioServerSocketChannel;
 import io.netty.handler.ssl.SslHandler;
+import io.netty.handler.timeout.WriteTimeoutHandler;
 import io.netty.util.concurrent.DefaultThreadFactory;
 
 import org.apache.hadoop.classification.InterfaceAudience;
@@ -601,6 +603,12 @@ public abstract class Server {
   public void setLogSlowRPCThresholdTime(long logSlowRPCThresholdMs) {
     this.logSlowRPCThresholdTime = rpcMetrics.getMetricsTimeUnit().
         convert(logSlowRPCThresholdMs, TimeUnit.MILLISECONDS);
+  }
+
+  /** Set the purge interval below the one-minute config granularity. */
+  @VisibleForTesting
+  void setPurgeIntervalForTesting(long nanos) {
+    this.purgeIntervalNanos = nanos;
   }
 
   private void setPurgeIntervalNanos(int purgeInterval) {
@@ -1874,9 +1882,15 @@ public abstract class Server {
     private volatile boolean isOnAuxiliaryPort;
     /** Creates a TLS engine per connection; null for plaintext. */
     private final SSLFactory sslFactory;
+    /** Close a connection that queues more than this; 0 for no limit. */
+    private final long maxQueuedResponseBytes;
 
     NettyListener(int port, SSLFactory sslFactory) throws IOException {
       this.sslFactory = sslFactory;
+      this.maxQueuedResponseBytes = conf.getLongBytes(
+          CommonConfigurationKeys.IPC_SERVER_NETTY_MAX_QUEUED_RESPONSE_BYTES_KEY,
+          CommonConfigurationKeys
+              .IPC_SERVER_NETTY_MAX_QUEUED_RESPONSE_BYTES_DEFAULT);
       InetSocketAddress address = new InetSocketAddress(bindAddress, port);
       int backlogLength = conf.getInt(
           CommonConfigurationKeysPublic.IPC_SERVER_LISTEN_QUEUE_SIZE_KEY,
@@ -1916,6 +1930,12 @@ public abstract class Server {
         if (socketSendBufferSize != 0) {
           bootstrap.childOption(ChannelOption.SO_SNDBUF, socketSendBufferSize);
         }
+        if (maxQueuedResponseBytes > 0) {
+          // the channel turns unwritable once this much output is queued
+          int high = (int) Math.min(Integer.MAX_VALUE, maxQueuedResponseBytes);
+          bootstrap.childOption(ChannelOption.WRITE_BUFFER_WATER_MARK,
+              new WriteBufferWaterMark(high / 2, high));
+        }
         serverChannel = bootstrap.register().syncUninterruptibly().channel();
       } catch (IOException | RuntimeException e) {
         IOUtils.cleanupWithLogger(LOG, acceptChannel);
@@ -1941,8 +1961,14 @@ public abstract class Server {
         // from ssl-server.xml via SSLFactory. All TLS work is the JDK's.
         ch.pipeline().addLast("tls", new SslHandler(sslFactory.createSSLEngine()));
       }
-      ch.pipeline().addLast(
-          new NettyRpcHandler(listenPort, isOnAuxiliaryPort));
+      // Like the Responder's purge: close the connection if a response
+      // cannot be sent within ipc.server.purge.interval, so a client that
+      // stops reading cannot hold server memory forever. Placed after TLS,
+      // so it times whole responses rather than TLS records.
+      ch.pipeline().addLast("writeTimeout",
+          new WriteTimeoutHandler(purgeIntervalNanos, TimeUnit.NANOSECONDS));
+      ch.pipeline().addLast(new NettyRpcHandler(listenPort, isOnAuxiliaryPort,
+          maxQueuedResponseBytes));
     }
 
     @Override
@@ -1982,17 +2008,20 @@ public abstract class Server {
   private class NettyRpcHandler extends ChannelInboundHandlerAdapter {
     private final int ingressPort;
     private final boolean isOnAuxiliaryPort;
+    private final long maxQueuedResponseBytes;
     private NettyConnection connection;
 
-    NettyRpcHandler(int ingressPort, boolean isOnAuxiliaryPort) {
+    NettyRpcHandler(int ingressPort, boolean isOnAuxiliaryPort,
+        long maxQueuedResponseBytes) {
       this.ingressPort = ingressPort;
       this.isOnAuxiliaryPort = isOnAuxiliaryPort;
+      this.maxQueuedResponseBytes = maxQueuedResponseBytes;
     }
 
     @Override
     public void channelActive(ChannelHandlerContext ctx) {
       NettyConnection c = new NettyConnection(ctx.channel(), Time.now(),
-          ingressPort, isOnAuxiliaryPort);
+          ingressPort, isOnAuxiliaryPort, maxQueuedResponseBytes);
       // If the connectionManager can't take it, close the connection.
       if (!connectionManager.register(c)) {
         connectionManager.droppedConnections.getAndIncrement();
@@ -3558,6 +3587,7 @@ public abstract class Server {
   private class NettyConnection extends Connection {
     private final io.netty.channel.Channel channel;
     private final Object sendLock = new Object();
+    private final long maxQueuedResponseBytes;
     /** Bytes being processed; only touched on the event loop. */
     private ByteBuf input;
     private final ReadableByteChannel readChannel = new ReadableByteChannel() {
@@ -3585,10 +3615,12 @@ public abstract class Server {
     };
 
     NettyConnection(io.netty.channel.Channel channel, long lastContact,
-        int ingressPort, boolean isOnAuxiliaryPort) {
+        int ingressPort, boolean isOnAuxiliaryPort,
+        long maxQueuedResponseBytes) {
       super(remoteInetAddress(channel), remotePort(channel), lastContact,
           ingressPort, isOnAuxiliaryPort);
       this.channel = channel;
+      this.maxQueuedResponseBytes = maxQueuedResponseBytes;
     }
 
     /**
@@ -3625,6 +3657,16 @@ public abstract class Server {
       // Writes are queued to the event loop in the order they are issued, so
       // wrapping and issuing under one lock keeps responses in order.
       synchronized (sendLock) {
+        // Checked before queueing this response, so one response larger than
+        // the limit can still be sent to a client that is reading.
+        if (maxQueuedResponseBytes > 0 && !channel.isWritable()) {
+          LOG.info("{}: closing connection {}: more than {} bytes of"
+              + " responses queued", Thread.currentThread().getName(), this,
+              maxQueuedResponseBytes);
+          call.rpcResponse = null;
+          closeConnection(this);
+          return;
+        }
         if (call.connection.useWrap) {
           wrapWithSasl(call);
         }

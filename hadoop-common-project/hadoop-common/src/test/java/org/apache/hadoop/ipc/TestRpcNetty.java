@@ -22,7 +22,13 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
@@ -30,6 +36,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.CommonConfigurationKeys;
@@ -229,6 +236,188 @@ public class TestRpcNetty extends TestRpcBase {
       assertEcho(first, "first still works");
     } finally {
       stop(server, first, second);
+    }
+  }
+
+
+  /**
+   * A TCP proxy that forwards both ways until the client has sent
+   * {@link #STALL_AFTER} bytes, then stops reading what the server sends, so
+   * the server's responses get stuck in its socket. Forwarding at first lets
+   * a TLS handshake finish: request data, and so any response, comes after
+   * it.
+   */
+  static class StallingProxy implements AutoCloseable {
+    static final long STALL_AFTER = 64 * 1024;
+    private final ServerSocket listen;
+    private final List<Socket> sockets = new ArrayList<>();
+    private final AtomicLong sentToServer = new AtomicLong();
+
+    StallingProxy(int serverPort) throws IOException {
+      listen = new ServerSocket(0, 1, InetAddress.getLoopbackAddress());
+      Thread acceptor = new Thread(() -> {
+        try {
+          Socket client = listen.accept();
+          Socket server = new Socket();
+          // keep the proxy's buffering small so the server stalls quickly
+          server.setReceiveBufferSize(4096);
+          server.connect(new InetSocketAddress(
+              InetAddress.getLoopbackAddress(), serverPort));
+          synchronized (sockets) {
+            sockets.add(client);
+            sockets.add(server);
+          }
+          Thread down = new Thread(() -> forwardUntilStalled(server, client),
+              "StallingProxy-down");
+          down.setDaemon(true);
+          down.start();
+          InputStream in = client.getInputStream();
+          OutputStream out = server.getOutputStream();
+          byte[] b = new byte[8192];
+          for (int n; (n = in.read(b)) >= 0;) {
+            out.write(b, 0, n);
+            sentToServer.addAndGet(n);
+          }
+        } catch (IOException e) {
+          // closed
+        }
+      }, "StallingProxy-up");
+      acceptor.setDaemon(true);
+      acceptor.start();
+    }
+
+    private void forwardUntilStalled(Socket server, Socket client) {
+      try {
+        InputStream in = server.getInputStream();
+        OutputStream out = client.getOutputStream();
+        byte[] b = new byte[4096];
+        while (sentToServer.get() < STALL_AFTER) {
+          int n = in.read(b);
+          if (n < 0) {
+            return;
+          }
+          out.write(b, 0, n);
+        }
+        // stalled: never read from the server again
+      } catch (IOException e) {
+        // closed
+      }
+    }
+
+    int getPort() {
+      return listen.getLocalPort();
+    }
+
+    @Override
+    public void close() throws IOException {
+      listen.close();
+      synchronized (sockets) {
+        for (Socket s : sockets) {
+          s.close();
+        }
+      }
+    }
+  }
+
+  /**
+   * Make calls whose large responses the client never reads, and return
+   * once the server has received them; the caller checks that the server
+   * closes the connection.
+   */
+  private void stallResponse(RPC.Server server, Configuration c,
+      StallingProxy proxy, ExecutorService pool, int calls, int size)
+      throws Exception {
+    final TestRpcService client = getClient(localhost(proxy.getPort()), c);
+    for (int i = 0; i < calls; i++) {
+      final long seed = i;
+      pool.submit(() -> {
+        try {
+          client.echo(null, newEchoRequest(
+              randomString(new Random(seed), size)));
+        } catch (Exception e) {
+          // expected once the connection is closed
+        }
+      });
+    }
+    // Wait for the server (fresh for each test) to take every call. Waiting
+    // for an open connection could miss one the server closes very quickly.
+    GenericTestUtils.waitFor(() -> server.getTotalRequests() >= calls,
+        20, 20000);
+  }
+
+  /**
+   * A response stuck for longer than the purge interval closes the
+   * connection (the NIO Responder's purge), so a client that stops reading
+   * cannot hold server memory forever. Run with both listeners.
+   */
+  @Test
+  public void testStuckResponseIsPurged() throws Exception {
+    for (boolean netty : new boolean[] {false, true}) {
+      Configuration c = newConf();
+      c.setBoolean(CommonConfigurationKeys.IPC_SERVER_NETTY_ENABLED_KEY, netty);
+      RPC.Server server = newServerBuilder(c).setNumHandlers(1).build();
+      server.setSocketSendBufSize(4096);
+      server.setPurgeIntervalForTesting(TimeUnit.SECONDS.toNanos(1));
+      server.start();
+      ExecutorService pool = Executors.newSingleThreadExecutor();
+      try (StallingProxy proxy = new StallingProxy(server.getPort())) {
+        stallResponse(server, c, proxy, pool, 1, 8 << 20);
+        // still open while the response is stuck but younger than the purge
+        Thread.sleep(300);
+        assertEquals(1, server.getNumOpenConnections());
+        GenericTestUtils.waitFor(() -> server.getNumOpenConnections() == 0,
+            100, 20000);
+      } finally {
+        pool.shutdownNow();
+        server.stop();
+      }
+    }
+  }
+
+  /**
+   * With ipc.server.netty.max-queued-response-bytes set, a connection is
+   * closed as soon as a response is ready while the limit is already
+   * queued, without waiting for the purge interval.
+   */
+  @Test
+  public void testQueuedResponseLimitClosesConnection() throws Exception {
+    Configuration c = newConf();
+    c.setLong(
+        CommonConfigurationKeys.IPC_SERVER_NETTY_MAX_QUEUED_RESPONSE_BYTES_KEY,
+        1 << 20);
+    RPC.Server server = newServerBuilder(c).setNumHandlers(1).build();
+    server.setSocketSendBufSize(4096);
+    server.start();   // purge interval stays at its 15 minute default
+    ExecutorService pool = Executors.newFixedThreadPool(2);
+    try (StallingProxy proxy = new StallingProxy(server.getPort())) {
+      // two 2 MB responses: the first is queued, the second exceeds 1 MB
+      stallResponse(server, c, proxy, pool, 2, 2 << 20);
+      GenericTestUtils.waitFor(() -> server.getNumOpenConnections() == 0,
+          100, 20000);
+    } finally {
+      pool.shutdownNow();
+      server.stop();
+    }
+  }
+
+  /** The limit does not stop a reading client getting a larger response. */
+  @Test
+  public void testQueuedResponseLimitAllowsLargeResponse() throws Exception {
+    Configuration c = newConf();
+    c.setLong(
+        CommonConfigurationKeys.IPC_SERVER_NETTY_MAX_QUEUED_RESPONSE_BYTES_KEY,
+        1 << 20);
+    RPC.Server server = newServerBuilder(c).setNumHandlers(2).build();
+    server.setSocketSendBufSize(4096);
+    server.start();
+    TestRpcService proxy = null;
+    try {
+      proxy = getClient(localhost(server.getPort()), c);
+      for (int i = 0; i < 3; i++) {
+        assertEcho(proxy, randomString(new Random(i), 4 << 20));
+      }
+    } finally {
+      stop(server, proxy);
     }
   }
 

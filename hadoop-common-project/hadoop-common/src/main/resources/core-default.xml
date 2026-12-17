@@ -2758,6 +2758,19 @@ are idle beyond the keepalive window.
 </property>
 
 <property>
+  <name>ipc.server.netty.max-queued-response-bytes</name>
+  <value>0</value>
+  <description>
+    PROTOTYPE (HADOOP-15977). With the Netty listener, close a connection when
+    a response is ready while more than this many bytes of earlier responses
+    are still queued for it, for example because the client has stopped
+    reading. One response larger than this can still be sent. 0 means no
+    limit, as with the NIO listener. Either way, a response that cannot be
+    sent within ipc.server.purge.interval closes the connection.
+  </description>
+</property>
+
+<property>
   <name>ipc.server.tls.enabled</name>
   <value>false</value>
   <description>
