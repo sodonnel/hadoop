@@ -2076,6 +2076,22 @@ public abstract class Server {
      * Everything but {@link #registered} runs on the accept thread.
      */
     private final class AcceptGate extends ChannelInboundHandlerAdapter {
+      /*
+       * The state of each accepted connection: HANDING_ON while the gate
+       * hands it to a loop, then the EventLoop it is counted against, then
+       * TAKEN_UP once that loop takes it up or it closes.
+       *
+       * These are static members of this Netty-only class, not of Server:
+       * Server must load without Netty on the classpath, for servers that
+       * use only the NIO listener (the shaded hadoop-client-runtime
+       * excludes io.netty, and projects such as Tez and Ratis run RPC
+       * servers). TestServerWithoutNetty checks this.
+       */
+      private static final AttributeKey<Object> ACCEPT_GATE_STATE =
+          AttributeKey.valueOf(Server.class, "acceptGateState");
+      private static final Object HANDING_ON = new Object();
+      private static final Object TAKEN_UP = new Object();
+
       private final int limit = readerPendingConnectionQueue;
       private final Map<EventLoop, AtomicInteger> pending =
           new ConcurrentHashMap<>();
@@ -2192,16 +2208,6 @@ public abstract class Server {
       }
     }
   }
-
-  /**
-   * For a connection accepted by a Netty listener, see AcceptGate:
-   * HANDING_ON while the gate hands it to a loop, then the EventLoop it is
-   * counted against, then TAKEN_UP once that loop takes it up or it closes.
-   */
-  private static final AttributeKey<Object> ACCEPT_GATE_STATE =
-      AttributeKey.valueOf(Server.class, "acceptGateState");
-  private static final Object HANDING_ON = new Object();
-  private static final Object TAKEN_UP = new Object();
 
   /**
    * Connections the main Netty listener has handed to its event loops that
