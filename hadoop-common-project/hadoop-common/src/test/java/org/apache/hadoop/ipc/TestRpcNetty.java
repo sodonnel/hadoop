@@ -159,12 +159,18 @@ public class TestRpcNetty extends TestRpcBase {
     assertEquals(3, eventLoopsAfterConnecting(c, 5));
   }
 
-  /** Without it, ipc.server.read.threadpool.size is used, as before. */
+  /**
+   * Without it, ipc.server.read.threadpool.size is used, but no fewer
+   * than 4: one loop, the read pool's default, is too few.
+   */
   @Test
-  public void testEventLoopThreadsDefaultsToReadThreads() throws Exception {
+  public void testEventLoopThreadsDefault() throws Exception {
     Configuration c = newConf();
+    assertEquals(4, eventLoopsAfterConnecting(c, 6));
     c.setInt(CommonConfigurationKeys.IPC_SERVER_RPC_READ_THREADS_KEY, 2);
-    assertEquals(2, eventLoopsAfterConnecting(c, 4));
+    assertEquals(4, eventLoopsAfterConnecting(c, 6));
+    c.setInt(CommonConfigurationKeys.IPC_SERVER_RPC_READ_THREADS_KEY, 5);
+    assertEquals(5, eventLoopsAfterConnecting(c, 7));
   }
 
   @Test
@@ -311,6 +317,8 @@ public class TestRpcNetty extends TestRpcBase {
   public void testPipelinedCallsOnOneConnection() throws Exception {
     Configuration c = newConf();
     c.setInt(CommonConfigurationKeys.IPC_SERVER_RPC_READ_THREADS_KEY, 1);
+    c.setInt(
+        CommonConfigurationKeys.IPC_SERVER_NETTY_EVENT_LOOP_THREADS_KEY, 1);
     Server server = setupTestServer(c, 4);
     TestRpcService proxy = null;
     ExecutorService pool = Executors.newFixedThreadPool(16);
@@ -611,6 +619,8 @@ public class TestRpcNetty extends TestRpcBase {
       throws Exception {
     Configuration c = newConf();
     c.setInt(CommonConfigurationKeys.IPC_SERVER_RPC_READ_THREADS_KEY, 1);
+    c.setInt(
+        CommonConfigurationKeys.IPC_SERVER_NETTY_EVENT_LOOP_THREADS_KEY, 1);
     // one handler with a queue of one call, so the loop blocks on the rest
     c.setInt(CommonConfigurationKeys.IPC_SERVER_HANDLER_QUEUE_SIZE_KEY, 1);
     // smaller than one response
@@ -669,6 +679,8 @@ public class TestRpcNetty extends TestRpcBase {
   public void testStopWithEventLoopBlockedOnFullCallQueue() throws Exception {
     Configuration c = newConf();
     c.setInt(CommonConfigurationKeys.IPC_SERVER_RPC_READ_THREADS_KEY, 1);
+    c.setInt(
+        CommonConfigurationKeys.IPC_SERVER_NETTY_EVENT_LOOP_THREADS_KEY, 1);
     // one handler with a queue of one call
     c.setInt(CommonConfigurationKeys.IPC_SERVER_HANDLER_QUEUE_SIZE_KEY, 1);
     RPC.Server server = newServerBuilder(c).setNumHandlers(1).build();
@@ -718,6 +730,8 @@ public class TestRpcNetty extends TestRpcBase {
       Configuration c = newConf();
       c.setBoolean(CommonConfigurationKeys.IPC_SERVER_NETTY_ENABLED_KEY, netty);
       c.setInt(CommonConfigurationKeys.IPC_SERVER_RPC_READ_THREADS_KEY, 1);
+      c.setInt(
+          CommonConfigurationKeys.IPC_SERVER_NETTY_EVENT_LOOP_THREADS_KEY, 1);
       c.setInt(
           CommonConfigurationKeys.IPC_SERVER_RPC_READ_CONNECTION_QUEUE_SIZE_KEY,
           queueSize);

@@ -2027,8 +2027,10 @@ public abstract class Server {
      * with TLS, encrypts and decrypts its bytes. With NIO those writes are
      * mostly done by the handler threads, so a Netty server needs more loops
      * than an NIO server needs readers for the same load.
-     * ipc.server.netty.event-loop.threads sets the number; 0, the default,
-     * uses ipc.server.read.threadpool.size, as before it existed.
+     * ipc.server.netty.event-loop.threads sets the number. 0, the default,
+     * uses ipc.server.read.threadpool.size but no fewer than 4: the read
+     * pool's default of 1 would leave a single loop to do all of that work
+     * for every connection.
      */
     private int eventLoopThreads() {
       int n = conf.getInt(
@@ -2039,7 +2041,8 @@ public abstract class Server {
             CommonConfigurationKeys.IPC_SERVER_NETTY_EVENT_LOOP_THREADS_KEY
                 + " must be at least 0, not " + n);
       }
-      return n > 0 ? n : readThreads;
+      return n > 0 ? n : Math.max(readThreads, CommonConfigurationKeys
+          .IPC_SERVER_NETTY_EVENT_LOOP_THREADS_MIN_AUTO);
     }
 
     /** Set up the pipeline for an accepted connection. */

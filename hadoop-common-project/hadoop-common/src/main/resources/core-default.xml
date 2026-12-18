@@ -2780,8 +2780,9 @@ are idle beyond the keepalive window.
     served by one loop, which reads its requests, writes its responses and,
     with TLS, encrypts and decrypts its traffic. The NIO listener does most
     response writes on the handler threads instead, so a Netty server usually
-    needs more loops than an NIO server needs readers. 0 means use
-    ipc.server.read.threadpool.size.
+    needs more loops than an NIO server needs readers. 0 means the larger of
+    4 and ipc.server.read.threadpool.size, whose own default of 1 would leave
+    a single loop doing all of that work.
   </description>
 </property>
 

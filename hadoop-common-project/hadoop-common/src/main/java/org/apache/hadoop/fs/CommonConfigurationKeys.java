@@ -81,11 +81,18 @@ public class CommonConfigurationKeys extends CommonConfigurationKeysPublic {
   /**
    * PROTOTYPE (HADOOP-15977): the number of Netty event loops per listener
    * port. A loop reads, writes and, with TLS, encrypts for its connections.
-   * 0 means use ipc.server.read.threadpool.size.
+   * 0, the default, means the larger of
+   * {@link #IPC_SERVER_NETTY_EVENT_LOOP_THREADS_MIN_AUTO} and
+   * ipc.server.read.threadpool.size.
    */
   public static final String IPC_SERVER_NETTY_EVENT_LOOP_THREADS_KEY =
       "ipc.server.netty.event-loop.threads";
   public static final int IPC_SERVER_NETTY_EVENT_LOOP_THREADS_DEFAULT = 0;
+  /**
+   * The fewest event loops used when ipc.server.netty.event-loop.threads is
+   * 0. Not yet benchmarked.
+   */
+  public static final int IPC_SERVER_NETTY_EVENT_LOOP_THREADS_MIN_AUTO = 4;
   /**
    * PROTOTYPE (HADOOP-15977): with the Netty listener, close a connection
    * when a response is ready while more than this many bytes of earlier
