@@ -44,18 +44,18 @@ public class TestRPCCallBenchmark {
   @Test
   @Timeout(value = 30)
   public void testBenchmarkWithNettyAndTls() throws Exception {
-    int rc = ToolRunner.run(new RPCCallBenchmark(),
-        new String[] {
-      "-D" + CommonConfigurationKeys.IPC_SERVER_NETTY_ENABLED_KEY + "=true",
-      "-D" + CommonConfigurationKeys.IPC_SERVER_NETTY_EVENT_LOOP_THREADS_KEY
-          + "=2",
-      "--clientThreads", "10",
-      "--serverThreads", "10",
-      "--time", "3",
-      "--messageSize", "1024",
-      "--host", "localhost",
-      "--tls",
-      "--engine", "protobuf"});
+    String[] args = {
+        "-D" + CommonConfigurationKeys.IPC_SERVER_NETTY_ENABLED_KEY + "=true",
+        "-D" + CommonConfigurationKeys.IPC_SERVER_NETTY_EVENT_LOOP_THREADS_KEY
+            + "=2",
+        "--clientThreads", "10",
+        "--serverThreads", "10",
+        "--time", "3",
+        "--messageSize", "1024",
+        "--host", "localhost",
+        "--tls",
+        "--engine", "protobuf"};
+    int rc = ToolRunner.run(new RPCCallBenchmark(), args);
     assertEquals(0, rc);
   }
 }

@@ -281,7 +281,7 @@ public class SSLFactory implements ConnectionConfigurator {
    * the server keystore.
    */
   public SSLEngine createSSLEngine(String peerHost, int peerPort)
-    throws GeneralSecurityException, IOException {
+      throws GeneralSecurityException, IOException {
     return configure(context.createSSLEngine(peerHost, peerPort));
   }
 

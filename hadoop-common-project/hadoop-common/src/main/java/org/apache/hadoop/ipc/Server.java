@@ -1562,15 +1562,16 @@ public abstract class Server {
    * Creates the listener for a port. A TLS port always uses the Netty
    * listener; otherwise ipc.server.netty.enabled chooses.
    */
-  private Listener createListener(int port, boolean tls) throws IOException {
+  private Listener createListener(int listenPort, boolean tls)
+      throws IOException {
     if (tls) {
-      return new NettyListener(port, tlsFactory);
+      return new NettyListener(listenPort, tlsFactory);
     }
     if (conf.getBoolean(CommonConfigurationKeys.IPC_SERVER_NETTY_ENABLED_KEY,
         CommonConfigurationKeys.IPC_SERVER_NETTY_ENABLED_DEFAULT)) {
-      return new NettyListener(port, null);
+      return new NettyListener(listenPort, null);
     }
-    return new NioListener(port);
+    return new NioListener(listenPort);
   }
 
   /** Listener using a java.nio selector and a pool of reader threads. */
