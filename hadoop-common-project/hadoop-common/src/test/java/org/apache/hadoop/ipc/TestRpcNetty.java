@@ -21,6 +21,7 @@ package org.apache.hadoop.ipc;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -175,6 +176,75 @@ public class TestRpcNetty extends TestRpcBase {
         () -> newServerBuilder(c).build());
     assertTrue(e.getMessage().contains(
         CommonConfigurationKeys.IPC_SERVER_NETTY_EVENT_LOOP_THREADS_KEY),
+        e.getMessage());
+  }
+
+  /**
+   * SO_RCVBUF that the OS gives a listening socket with this setting
+   * (0: not set). The OS may round, double (Linux) or cap the value.
+   */
+  private static int referenceReceiveBuffer(int size) throws IOException {
+    try (java.nio.channels.ServerSocketChannel ss =
+        java.nio.channels.ServerSocketChannel.open()) {
+      if (size > 0) {
+        ss.setOption(java.net.StandardSocketOptions.SO_RCVBUF, size);
+      }
+      ss.bind(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0));
+      return ss.getOption(java.net.StandardSocketOptions.SO_RCVBUF);
+    }
+  }
+
+  /** The listening socket's SO_RCVBUF with the setting (null: unset). */
+  private int listenerReceiveBuffer(boolean netty, String size)
+      throws Exception {
+    Configuration c = newConf();
+    c.setBoolean(CommonConfigurationKeys.IPC_SERVER_NETTY_ENABLED_KEY, netty);
+    if (size != null) {
+      c.set(CommonConfigurationKeys.IPC_SERVER_SOCKET_RECV_BUFFER_SIZE_KEY,
+          size);
+    }
+    Server server = setupTestServer(c, 1);
+    TestRpcService proxy = null;
+    try {
+      proxy = getClient(localhost(server.getPort()), c);
+      assertEcho(proxy, "hello");
+      return server.getListenerReceiveBufferSize();
+    } finally {
+      stop(server, proxy);
+    }
+  }
+
+  /**
+   * ipc.server.socket.recv.buffer.size sets SO_RCVBUF on the listening
+   * socket, before bind, with both listeners; unset or 0, the OS default
+   * is kept. Accepted connections inherit it, but how the OS then sizes
+   * them varies (macOS gives loopback connections a floor of about 320 KB
+   * and auto-tunes them), so the test compares the listening socket with
+   * a plain JDK one given the same setting.
+   */
+  @Test
+  public void testSocketReceiveBufferSize() throws Exception {
+    int osDefault = referenceReceiveBuffer(0);
+    int configured = referenceReceiveBuffer(96 * 1024);
+    assumeTrue(osDefault != configured,
+        "the OS gives 96k and the default the same buffer");
+    for (boolean netty : new boolean[] {false, true}) {
+      String which = netty ? "netty" : "nio";
+      assertEquals(osDefault, listenerReceiveBuffer(netty, null), which);
+      assertEquals(osDefault, listenerReceiveBuffer(netty, "0"), which);
+      assertEquals(configured, listenerReceiveBuffer(netty, "96k"), which);
+    }
+  }
+
+  @Test
+  public void testNegativeSocketReceiveBufferSizeRejected() throws Exception {
+    Configuration c = newConf();
+    c.setLong(CommonConfigurationKeys.IPC_SERVER_SOCKET_RECV_BUFFER_SIZE_KEY,
+        -1);
+    IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+        () -> newServerBuilder(c).build());
+    assertTrue(e.getMessage().contains(
+        CommonConfigurationKeys.IPC_SERVER_SOCKET_RECV_BUFFER_SIZE_KEY),
         e.getMessage());
   }
 

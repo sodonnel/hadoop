@@ -517,6 +517,8 @@ public abstract class Server {
         }
   };
   private int socketSendBufferSize;
+  /** SO_RCVBUF for accepted connections; 0 leaves the OS default. */
+  private final int socketReceiveBufferSize;
   private final int maxDataLength;
   private final boolean tcpNoDelay; // if T then disable Nagle's Algorithm
   // PROTOTYPE (HADOOP-15977): TLS on the main and auxiliary ports.
@@ -1556,6 +1558,29 @@ public abstract class Server {
     void doStop();
     InetSocketAddress getAddress();
     void setIsAuxiliary();
+    /** The bound listening socket. */
+    ServerSocketChannel getAcceptChannel();
+  }
+
+  /** SO_RCVBUF of the main listening socket, which connections inherit. */
+  @VisibleForTesting
+  int getListenerReceiveBufferSize() throws IOException {
+    return listener.getAcceptChannel().getOption(
+        StandardSocketOptions.SO_RCVBUF);
+  }
+
+  /**
+   * Apply ipc.server.socket.recv.buffer.size to a listening socket.
+   * Accepted connections inherit it. It must be set before bind(): the TCP
+   * window scale is agreed in the handshake, so a buffer above 64 KB only
+   * takes effect if the listening socket has it when connections arrive.
+   */
+  private void setReceiveBufferSize(ServerSocketChannel channel)
+      throws IOException {
+    if (socketReceiveBufferSize > 0) {
+      channel.setOption(StandardSocketOptions.SO_RCVBUF,
+          socketReceiveBufferSize);
+    }
   }
 
   /**
@@ -1597,6 +1622,7 @@ public abstract class Server {
       acceptChannel = ServerSocketChannel.open();
       acceptChannel.configureBlocking(false);
       acceptChannel.setOption(StandardSocketOptions.SO_REUSEADDR, reuseAddr);
+      setReceiveBufferSize(acceptChannel);
 
       // Bind the server socket to the local host and port
       bind(acceptChannel.socket(), address, backlogLength, conf, portRangeConfig);
@@ -1782,6 +1808,11 @@ public abstract class Server {
     public InetSocketAddress getAddress() {
       return (InetSocketAddress)acceptChannel.socket().getLocalSocketAddress();
     }
+
+    @Override
+    public ServerSocketChannel getAcceptChannel() {
+      return acceptChannel;
+    }
     
     void doAccept(SelectionKey key) throws InterruptedException, IOException,  OutOfMemoryError {
       ServerSocketChannel server = (ServerSocketChannel) key.channel();
@@ -1921,6 +1952,7 @@ public abstract class Server {
       TrackingThreadFactory ioFactory = null;
       try {
         acceptChannel.setOption(StandardSocketOptions.SO_REUSEADDR, reuseAddr);
+        setReceiveBufferSize(acceptChannel);
         bind(acceptChannel.socket(), address, backlogLength, conf,
             portRangeConfig);
         listenPort = acceptChannel.socket().getLocalPort();
@@ -2048,6 +2080,11 @@ public abstract class Server {
     @Override
     public InetSocketAddress getAddress() {
       return (InetSocketAddress)acceptChannel.socket().getLocalSocketAddress();
+    }
+
+    @Override
+    public ServerSocketChannel getAcceptChannel() {
+      return acceptChannel;
     }
 
     @Override
@@ -4170,6 +4207,16 @@ public abstract class Server {
     this.rpcRequestClass = rpcRequestClass; 
     this.handlerCount = handlerCount;
     this.socketSendBufferSize = 0;
+    long recvBuf = conf.getLongBytes(
+        CommonConfigurationKeys.IPC_SERVER_SOCKET_RECV_BUFFER_SIZE_KEY,
+        CommonConfigurationKeys.IPC_SERVER_SOCKET_RECV_BUFFER_SIZE_DEFAULT);
+    if (recvBuf < 0 || recvBuf > Integer.MAX_VALUE) {
+      throw new IllegalArgumentException(
+          CommonConfigurationKeys.IPC_SERVER_SOCKET_RECV_BUFFER_SIZE_KEY
+              + " must be between 0 and " + Integer.MAX_VALUE + ", not "
+              + recvBuf);
+    }
+    this.socketReceiveBufferSize = (int) recvBuf;
     this.serverName = serverName;
     this.auxiliaryListenerMap = null;
     this.maxDataLength = conf.getInt(CommonConfigurationKeys.IPC_MAXIMUM_DATA_LENGTH,

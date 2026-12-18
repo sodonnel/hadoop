@@ -2705,6 +2705,20 @@ are idle beyond the keepalive window.
 </property>
 
 <property>
+  <name>ipc.server.socket.recv.buffer.size</name>
+  <value>0</value>
+  <description>
+    PROTOTYPE (HADOOP-15977). The socket receive buffer (SO_RCVBUF) for
+    connections the RPC server accepts, in bytes. Size suffixes such as 256k
+    are allowed. It is set on the listening socket before it is bound, so
+    that buffers above 64 KB can use TCP window scaling, and accepted
+    connections inherit it. 0 leaves the operating system default. Applies
+    to both the NIO and Netty listeners. The operating system may round the
+    value or cap it (on Linux, net.core.rmem_max).
+  </description>
+</property>
+
+<property>
     <name>ipc.server.log.slow.rpc</name>
     <value>false</value>
     <description>This setting is useful to troubleshoot performance issues for

@@ -133,6 +133,17 @@ public class CommonConfigurationKeys extends CommonConfigurationKeysPublic {
   public static final boolean IPC_CLIENT_TLS_HOSTNAME_VERIFICATION_DEFAULT =
       true;
   
+  /**
+   * The socket receive buffer (SO_RCVBUF) for connections the RPC server
+   * accepts, in bytes; size suffixes such as 256k are allowed. 0 leaves the
+   * operating system default, which is what the server did before this
+   * setting existed. Applies to both the NIO and Netty listeners.
+   * PROTOTYPE (HADOOP-15977).
+   */
+  public static final String IPC_SERVER_SOCKET_RECV_BUFFER_SIZE_KEY =
+      "ipc.server.socket.recv.buffer.size";
+  public static final long IPC_SERVER_SOCKET_RECV_BUFFER_SIZE_DEFAULT = 0;
+
   /** Number of pending connections that may be queued per socket reader */
   public static final String IPC_SERVER_RPC_READ_CONNECTION_QUEUE_SIZE_KEY =
       "ipc.server.read.connection-queue.size";
