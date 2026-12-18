@@ -29,6 +29,7 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.security.PrivilegedExceptionAction;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -42,6 +43,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.CommonConfigurationKeys;
 import org.apache.hadoop.fs.CommonConfigurationKeysPublic;
+import org.apache.hadoop.security.UserGroupInformation;
 import org.apache.hadoop.test.GenericTestUtils;
 import org.apache.hadoop.thirdparty.protobuf.ServiceException;
 import org.junit.jupiter.api.Test;
@@ -110,6 +112,63 @@ public class TestRpcNetty extends TestRpcBase {
     } finally {
       stop(server, proxy);
     }
+  }
+
+  /**
+   * Connect clients as different users, so each gets its own connection,
+   * and return how many event loops the server then runs.
+   */
+  private int eventLoopsAfterConnecting(Configuration c, int clients)
+      throws Exception {
+    Server server = setupTestServer(c, 2);
+    TestRpcService[] proxies = new TestRpcService[clients];
+    try {
+      for (int i = 0; i < clients; i++) {
+        final TestRpcService p = UserGroupInformation
+            .createUserForTesting("loop-user-" + i, new String[0])
+            .doAs((PrivilegedExceptionAction<TestRpcService>) () ->
+                getClient(localhost(server.getPort()), c));
+        proxies[i] = p;
+        assertEcho(p, "client " + i);
+      }
+      assertEquals(clients, server.getNumOpenConnections());
+      // Netty starts a loop's thread when its first connection arrives, and
+      // gives connections to the loops in turn.
+      return countThreadsNamed(
+          "IPC Server netty reader on port " + server.getPort() + "-");
+    } finally {
+      stop(server, proxies);
+    }
+  }
+
+  /** ipc.server.netty.event-loop.threads sets the number of event loops. */
+  @Test
+  public void testEventLoopThreads() throws Exception {
+    Configuration c = newConf();
+    c.setInt(CommonConfigurationKeys.IPC_SERVER_RPC_READ_THREADS_KEY, 1);
+    c.setInt(CommonConfigurationKeys.IPC_SERVER_NETTY_EVENT_LOOP_THREADS_KEY,
+        3);
+    assertEquals(3, eventLoopsAfterConnecting(c, 5));
+  }
+
+  /** Without it, ipc.server.read.threadpool.size is used, as before. */
+  @Test
+  public void testEventLoopThreadsDefaultsToReadThreads() throws Exception {
+    Configuration c = newConf();
+    c.setInt(CommonConfigurationKeys.IPC_SERVER_RPC_READ_THREADS_KEY, 2);
+    assertEquals(2, eventLoopsAfterConnecting(c, 4));
+  }
+
+  @Test
+  public void testNegativeEventLoopThreadsRejected() throws Exception {
+    Configuration c = newConf();
+    c.setInt(CommonConfigurationKeys.IPC_SERVER_NETTY_EVENT_LOOP_THREADS_KEY,
+        -1);
+    IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+        () -> newServerBuilder(c).build());
+    assertTrue(e.getMessage().contains(
+        CommonConfigurationKeys.IPC_SERVER_NETTY_EVENT_LOOP_THREADS_KEY),
+        e.getMessage());
   }
 
   /** With the switch off the built-in NIO listener is used. */

@@ -2753,7 +2753,21 @@ are idle beyond the keepalive window.
     PROTOTYPE (HADOOP-15977). If true, RPC servers accept and read
     connections with Netty instead of the built-in NIO listener. The RPC
     protocol is unchanged, so clients need no change.
-    ipc.server.read.threadpool.size sets the number of Netty event loops.
+    ipc.server.netty.event-loop.threads sets the number of Netty event loops.
+  </description>
+</property>
+
+<property>
+  <name>ipc.server.netty.event-loop.threads</name>
+  <value>0</value>
+  <description>
+    PROTOTYPE (HADOOP-15977). The number of Netty event loops for each
+    listener port when ipc.server.netty.enabled is true. Each connection is
+    served by one loop, which reads its requests, writes its responses and,
+    with TLS, encrypts and decrypts its traffic. The NIO listener does most
+    response writes on the handler threads instead, so a Netty server usually
+    needs more loops than an NIO server needs readers. 0 means use
+    ipc.server.read.threadpool.size.
   </description>
 </property>
 

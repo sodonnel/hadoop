@@ -73,12 +73,19 @@ public class CommonConfigurationKeys extends CommonConfigurationKeysPublic {
 
   /**
    * PROTOTYPE (HADOOP-15977): serve RPC through Netty instead of the
-   * built-in NIO listener. The RPC protocol and processing are unchanged;
-   * ipc.server.read.threadpool.size sets the number of Netty event loops.
+   * built-in NIO listener. The RPC protocol and processing are unchanged.
    */
   public static final String IPC_SERVER_NETTY_ENABLED_KEY =
       "ipc.server.netty.enabled";
   public static final boolean IPC_SERVER_NETTY_ENABLED_DEFAULT = false;
+  /**
+   * PROTOTYPE (HADOOP-15977): the number of Netty event loops per listener
+   * port. A loop reads, writes and, with TLS, encrypts for its connections.
+   * 0 means use ipc.server.read.threadpool.size.
+   */
+  public static final String IPC_SERVER_NETTY_EVENT_LOOP_THREADS_KEY =
+      "ipc.server.netty.event-loop.threads";
+  public static final int IPC_SERVER_NETTY_EVENT_LOOP_THREADS_DEFAULT = 0;
   /**
    * PROTOTYPE (HADOOP-15977): with the Netty listener, close a connection
    * when a response is ready while more than this many bytes of earlier

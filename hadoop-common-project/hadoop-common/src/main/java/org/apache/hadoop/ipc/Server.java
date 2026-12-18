@@ -1915,7 +1915,7 @@ public abstract class Server {
             "IPC Server netty acceptor on port " + listenPort, true));
         ioFactory = new TrackingThreadFactory(
             "IPC Server netty reader on port " + listenPort);
-        io = new NioEventLoopGroup(readThreads, ioFactory);
+        io = new NioEventLoopGroup(eventLoopThreads(), ioFactory);
         ServerBootstrap bootstrap = new ServerBootstrap()
             .group(accept, io)
             .channelFactory((io.netty.channel.ChannelFactory<ServerChannel>)
@@ -1956,6 +1956,27 @@ public abstract class Server {
       ioThreads = ioFactory;
       LOG.info("Listener (Netty{}) at {}:{}", sslFactory != null ? ", TLS" : "",
           bindAddress, listenPort);
+    }
+
+    /**
+     * The number of event loops. Each connection is served by one loop for
+     * its life, and that loop reads its requests, writes its responses and,
+     * with TLS, encrypts and decrypts its bytes. With NIO those writes are
+     * mostly done by the handler threads, so a Netty server needs more loops
+     * than an NIO server needs readers for the same load.
+     * ipc.server.netty.event-loop.threads sets the number; 0, the default,
+     * uses ipc.server.read.threadpool.size, as before it existed.
+     */
+    private int eventLoopThreads() {
+      int n = conf.getInt(
+          CommonConfigurationKeys.IPC_SERVER_NETTY_EVENT_LOOP_THREADS_KEY,
+          CommonConfigurationKeys.IPC_SERVER_NETTY_EVENT_LOOP_THREADS_DEFAULT);
+      if (n < 0) {
+        throw new IllegalArgumentException(
+            CommonConfigurationKeys.IPC_SERVER_NETTY_EVENT_LOOP_THREADS_KEY
+                + " must be at least 0, not " + n);
+      }
+      return n > 0 ? n : readThreads;
     }
 
     /** Set up the pipeline for an accepted connection. */
