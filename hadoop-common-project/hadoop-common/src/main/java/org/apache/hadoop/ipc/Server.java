@@ -68,6 +68,7 @@ import java.util.TimerTask;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -3866,7 +3867,6 @@ public abstract class Server {
    */
   private class NettyConnection extends Connection {
     private final io.netty.channel.Channel channel;
-    private final Object sendLock = new Object();
     private final long maxQueuedResponseBytes;
     /** Bytes being processed; only touched on the event loop. */
     private ByteBuf input;
@@ -3934,36 +3934,74 @@ public abstract class Server {
 
     @Override
     void doRespond(RpcCall call) throws IOException {
-      // Writes are queued to the event loop in the order they are issued, so
-      // wrapping and issuing under one lock keeps responses in order.
-      synchronized (sendLock) {
-        // Checked before queueing this response, so one response larger than
-        // the limit can still be sent to a client that is reading.
-        if (maxQueuedResponseBytes > 0 && !channel.isWritable()) {
-          LOG.info("{}: closing connection {}: more than {} bytes of"
-              + " responses queued", Thread.currentThread().getName(), this,
-              maxQueuedResponseBytes);
-          call.rpcResponse = null;
-          closeConnection(this);
-          return;
-        }
-        if (call.connection.useWrap) {
-          wrapWithSasl(call);
-        }
-        final int length = call.rpcResponse.remaining();
-        ByteBuf out = Unpooled.wrappedBuffer(call.rpcResponse);
+      // Checked before queueing this response, so one response larger than
+      // the limit can still be sent to a client that is reading.
+      if (maxQueuedResponseBytes > 0 && !channel.isWritable()) {
+        LOG.info("{}: closing connection {}: more than {} bytes of"
+            + " responses queued", Thread.currentThread().getName(), this,
+            maxQueuedResponseBytes);
         call.rpcResponse = null;
-        channel.writeAndFlush(out).addListener(f -> {
-          call.connection.decRpcCount();
-          if (f.isSuccess()) {
-            rpcMetrics.incrSentBytes(length);
-          } else {
-            LOG.debug("{}: failed to send response for {}",
-                Thread.currentThread().getName(), call, f.cause());
-            closeConnection(this);
-          }
-        });
+        closeConnection(this);
+        return;
       }
+      if (!call.connection.useWrap) {
+        // Unwrapped responses may be sent in any order: the client matches
+        // each to its call by call id.
+        write(call);
+        return;
+      }
+      // SASL wrapping numbers the responses and the client rejects one that
+      // arrives out of sequence, so they must be written in the order they
+      // are wrapped. Wrapping on the calling thread cannot guarantee that:
+      // a handler thread's write is queued to the event loop, while a write
+      // made on the loop itself (an error response from the reader, such as
+      // a call queue backoff) is sent at once, ahead of responses that were
+      // wrapped earlier and are still queued. So wrap on the loop, which
+      // also does the write, immediately before writing.
+      EventLoop loop = channel.eventLoop();
+      if (loop.inEventLoop()) {
+        wrapAndWrite(call);
+        return;
+      }
+      try {
+        loop.execute(() -> wrapAndWrite(call));
+      } catch (RejectedExecutionException e) {
+        // the loop has shut down, so the server is stopping
+        call.rpcResponse = null;
+        closeConnection(this);
+      }
+    }
+
+    /** SASL wrap a response and write it. Runs on the event loop. */
+    private void wrapAndWrite(RpcCall call) {
+      try {
+        wrapWithSasl(call);
+      } catch (IOException | RuntimeException e) {
+        // The wrap may have used a sequence number, so no later response
+        // could be sent on this connection either.
+        LOG.warn("{}: closing connection {}: unable to wrap response for {}",
+            Thread.currentThread().getName(), this, call, e);
+        call.rpcResponse = null;
+        closeConnection(this);
+        return;
+      }
+      write(call);
+    }
+
+    private void write(RpcCall call) {
+      final int length = call.rpcResponse.remaining();
+      ByteBuf out = Unpooled.wrappedBuffer(call.rpcResponse);
+      call.rpcResponse = null;
+      channel.writeAndFlush(out).addListener(f -> {
+        call.connection.decRpcCount();
+        if (f.isSuccess()) {
+          rpcMetrics.incrSentBytes(length);
+        } else {
+          LOG.debug("{}: failed to send response for {}",
+              Thread.currentThread().getName(), call, f.cause());
+          closeConnection(this);
+        }
+      });
     }
 
     @Override
