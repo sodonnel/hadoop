@@ -497,7 +497,7 @@ public class NetUtils {
    */
   public static SocketInputWrapper getInputStream(Socket socket, long timeout) 
                                            throws IOException {
-    InputStream stm = useSocketStreams(socket) ?
+    InputStream stm = (socket.getChannel() == null) ? 
           socket.getInputStream() : new SocketInputStream(socket);
     SocketInputWrapper w = new SocketInputWrapper(socket, stm);
     w.setTimeout(timeout);
@@ -551,20 +551,8 @@ public class NetUtils {
    */
   public static OutputStream getOutputStream(Socket socket, long timeout) 
                                              throws IOException {
-    return useSocketStreams(socket) ?
-            socket.getOutputStream() : new SocketOutputStream(socket, timeout);
-  }
-
-  /**
-   * Whether to use the socket's own streams rather than its channel. A TLS
-   * socket layered over a connected socket (see
-   * {@link javax.net.ssl.SSLSocketFactory#createSocket(Socket, String, int,
-   * boolean)}) reports the underlying plain channel from getChannel(), but
-   * reading or writing that channel would bypass TLS.
-   */
-  private static boolean useSocketStreams(Socket socket) {
-    return socket.getChannel() == null
-        || socket instanceof javax.net.ssl.SSLSocket;
+    return (socket.getChannel() == null) ? 
+            socket.getOutputStream() : new SocketOutputStream(socket, timeout);            
   }
   
   /**

@@ -20,8 +20,6 @@ package org.apache.hadoop.ipc;
 
 import java.security.Security;
 
-import org.junit.jupiter.api.Disabled;
-
 /**
  * Runs all of {@link TestRpcNettyTls} with TLS 1.3 key limits so low that
  * both sides send KeyUpdate messages every few kilobytes.
@@ -31,20 +29,15 @@ import org.junit.jupiter.api.Disabled;
  * each test class in a fresh JVM (reuseForks=false), so this does not leak
  * into other tests.
  * <p>
- * DISABLED: the RPC client's JDK SSLSocket has a KeyUpdate race. The
- * writer's own key update and the reader's reply to update_requested can
- * both send a KeyUpdate yet install the same key, so the server fails with
- * bad_record_mac (seen in testPipelinedCallsOnOneConnection). This is the
- * same client bug found with the tls-channel server prototype; see
- * prototype.md on branch HADOOP-15977-tls-prototype.
- * <p>
- * The SSLSocket deadlock seen with the tls-channel server was not seen
- * here (testLargeResponsesWithSmallSendBuffer passed 6 of 6). Netty's
- * SslHandler keeps reading while its own output is queued, so the client's
- * blocked writer always drains; it buffers that output without a limit.
+ * This was disabled while the RPC client used the JDK SSLSocket, which has
+ * a KeyUpdate race: the writer's own key update and the reader's reply to
+ * update_requested could both send a KeyUpdate yet install the same key,
+ * so the server failed with bad_record_mac (seen in
+ * testPipelinedCallsOnOneConnection, 2 of 2 runs). The client now uses
+ * {@link TlsStreams} over an SSLEngine, where all output is produced in
+ * serialized wrap() calls, and its reader never waits for a blocked
+ * writer, so SSLSocket's KeyUpdate deadlock cannot happen either.
  */
-@Disabled("JDK SSLSocket KeyUpdate key race in the RPC client; see class"
-    + " comment")
 public class TestRpcNettyTlsKeyUpdate extends TestRpcNettyTls {
   static {
     Security.setProperty("jdk.tls.keyLimits",

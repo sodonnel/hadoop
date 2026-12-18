@@ -263,7 +263,29 @@ public class SSLFactory implements ConnectionConfigurator {
    */
   public SSLEngine createSSLEngine()
     throws GeneralSecurityException, IOException {
-    SSLEngine sslEngine = context.createSSLEngine();
+    return configure(context.createSSLEngine());
+  }
+
+  /**
+   * Returns a configured SSLEngine for a connection to the given peer. A
+   * client engine needs the peer's host for SNI, for hostname verification
+   * (SSLParameters#setEndpointIdentificationAlgorithm) and to resume
+   * sessions with that peer.
+   *
+   * @param peerHost the host name or address the peer was reached by.
+   * @param peerPort the peer's port.
+   * @return the configured SSLEngine.
+   * @throws GeneralSecurityException thrown if the SSL engine could not
+   * be initialized.
+   * @throws IOException thrown if and IO error occurred while loading
+   * the server keystore.
+   */
+  public SSLEngine createSSLEngine(String peerHost, int peerPort)
+    throws GeneralSecurityException, IOException {
+    return configure(context.createSSLEngine(peerHost, peerPort));
+  }
+
+  private SSLEngine configure(SSLEngine sslEngine) {
     if (mode == Mode.CLIENT) {
       sslEngine.setUseClientMode(true);
     } else {

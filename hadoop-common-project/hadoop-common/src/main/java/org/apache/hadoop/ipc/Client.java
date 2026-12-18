@@ -61,8 +61,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import javax.net.SocketFactory;
+import javax.net.ssl.SSLEngine;
 import javax.net.ssl.SSLParameters;
-import javax.net.ssl.SSLSocket;
 import javax.security.sasl.Sasl;
 import javax.security.sasl.SaslException;
 import java.io.*;
@@ -812,36 +812,31 @@ public class Client implements AutoCloseable {
 
     
     /**
-     * Replaces the connected socket with a TLS socket layered over it and
-     * completes the TLS handshake. The JDK implements the protocol; the
-     * protocols and key material come from the configured ssl-client.xml.
-     * The handshake is bounded by the socket's read timeout.
-     * PROTOTYPE (HADOOP-15977).
+     * Creates the client-mode TLS engine for this connection. The JDK
+     * implements the protocol; the protocols and key material come from
+     * the configured ssl-client.xml. PROTOTYPE (HADOOP-15977).
+     * <p>
+     * The connection uses the engine through {@link TlsStreams} over the
+     * plain socket's streams, rather than an SSLSocket, whose blocking
+     * implementation has a KeyUpdate key race and deadlock when one thread
+     * reads while others write. See TlsStreams.
      */
-    private void upgradeToTls() throws IOException {
+    private SSLEngine createTlsEngine() throws IOException {
       SSLFactory factory = getTlsFactory(remoteId.conf);
-      String host = remoteId.getTlsPeerHost();
-      SSLSocket tlsSocket;
       try {
-        tlsSocket = (SSLSocket) factory.createSSLSocketFactory()
-            .createSocket(socket, host, server.getPort(), true);
-        // SSLFactory applies its configured protocols to engines, not to
-        // sockets, so copy them from a client-mode engine.
-        SSLParameters params = factory.createSSLEngine().getSSLParameters();
+        // the host as the caller gave it, for SNI and hostname checks
+        SSLEngine engine = factory.createSSLEngine(remoteId.getTlsPeerHost(),
+            server.getPort());
         if (remoteId.getTlsHostnameVerification()) {
           // Check the server certificate against the host we connected to.
+          SSLParameters params = engine.getSSLParameters();
           params.setEndpointIdentificationAlgorithm("HTTPS");
+          engine.setSSLParameters(params);
         }
-        tlsSocket.setSSLParameters(params);
+        return engine;
       } catch (GeneralSecurityException e) {
-        throw new IOException("Unable to create TLS socket to " + server, e);
+        throw new IOException("Unable to create TLS engine for " + server, e);
       }
-      // Closing the TLS socket closes the plain socket underneath.
-      socket = tlsSocket;
-      tlsSocket.startHandshake();
-      LOG.debug("TLS connection to {} established with {} / {}", server,
-          tlsSocket.getSession().getProtocol(),
-          tlsSocket.getSession().getCipherSuite());
     }
 
     /** Connect to the server and set up the I/O streams. It then sends
@@ -874,12 +869,11 @@ public class Client implements AutoCloseable {
         Random rand = null;
         while (true) {
           setupConnection(ticket);
-          if (remoteId.getUseTls()) {
-            // Not retried by setupConnection: certificate or protocol
-            // errors will not go away by reconnecting.
-            upgradeToTls();
-          }
-          ipcStreams = new IpcStreams(socket, maxResponseLength);
+          // The TLS handshake, if any, is done here, bounded by the socket's
+          // read timeout. It is not retried by setupConnection: certificate
+          // or protocol errors will not go away by reconnecting.
+          ipcStreams = new IpcStreams(socket, maxResponseLength,
+              remoteId.getUseTls() ? createTlsEngine() : null, server);
           writeConnectionHeader(ipcStreams);
           if (authProtocol == AuthProtocol.SASL) {
             try {
@@ -2021,11 +2015,36 @@ public class Client implements AutoCloseable {
     private boolean firstResponse = true;
 
     IpcStreams(Socket socket, int maxResponseLength) throws IOException {
+      this(socket, maxResponseLength, null, null);
+    }
+
+    /**
+     * @param tlsEngine if not null, run TLS with this engine over the
+     *                  socket, completing the handshake before returning.
+     *                  PROTOTYPE (HADOOP-15977).
+     * @param peer the server, for messages.
+     */
+    IpcStreams(Socket socket, int maxResponseLength, SSLEngine tlsEngine,
+        Object peer) throws IOException {
       this.maxResponseLength = maxResponseLength;
-      setInputStream(
-          new BufferedInputStream(NetUtils.getInputStream(socket)));
-      setOutputStream(
-          new BufferedOutputStream(NetUtils.getOutputStream(socket)));
+      InputStream rawIn = NetUtils.getInputStream(socket);
+      OutputStream rawOut = NetUtils.getOutputStream(socket);
+      if (tlsEngine != null) {
+        TlsStreams tls = new TlsStreams(tlsEngine, rawIn, rawOut, peer);
+        try {
+          tls.handshake();
+        } catch (IOException | RuntimeException e) {
+          tls.close();
+          throw e;
+        }
+        LOG.debug("TLS connection to {} established with {} / {}", peer,
+            tlsEngine.getSession().getProtocol(),
+            tlsEngine.getSession().getCipherSuite());
+        rawIn = tls.getInputStream();
+        rawOut = tls.getOutputStream();
+      }
+      setInputStream(new BufferedInputStream(rawIn));
+      setOutputStream(new BufferedOutputStream(rawOut));
     }
 
     void setSaslClient(SaslRpcClient client) throws IOException {
