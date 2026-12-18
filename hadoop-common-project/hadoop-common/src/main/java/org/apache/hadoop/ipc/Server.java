@@ -53,6 +53,7 @@ import java.nio.channels.WritableByteChannel;
 import java.nio.charset.StandardCharsets;
 import java.security.PrivilegedExceptionAction;
 import java.util.ArrayList;
+import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
@@ -86,6 +87,7 @@ import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.ChannelInitializer;
+import io.netty.channel.EventLoop;
 import io.netty.channel.ChannelOption;
 import io.netty.channel.EventLoopGroup;
 import io.netty.channel.ServerChannel;
@@ -94,6 +96,8 @@ import io.netty.channel.nio.NioEventLoopGroup;
 import io.netty.channel.socket.nio.NioServerSocketChannel;
 import io.netty.handler.ssl.SslHandler;
 import io.netty.handler.timeout.WriteTimeoutHandler;
+import io.netty.util.Attribute;
+import io.netty.util.AttributeKey;
 import io.netty.util.concurrent.DefaultThreadFactory;
 
 import org.apache.hadoop.classification.InterfaceAudience;
@@ -1872,6 +1876,12 @@ public abstract class Server {
    * callQueue.put(), which stops reading on that loop's connections. That is
    * the server's existing backpressure. Responses still drain, because
    * handlers do not wait for their writes.
+   * <p>
+   * Also as with NIO, at most ipc.server.read.connection-queue.size accepted
+   * connections may wait for each event loop to take them up. When a loop
+   * has that many, the listener stops accepting, so new connections wait in
+   * the kernel's listen backlog, until the loop catches up. See
+   * {@link AcceptGate}.
    */
   private class NettyListener implements Listener {
     private final ServerSocketChannel acceptChannel;
@@ -1886,6 +1896,8 @@ public abstract class Server {
     private final SSLFactory sslFactory;
     /** Close a connection that queues more than this; 0 for no limit. */
     private final long maxQueuedResponseBytes;
+    /** Limits the accepted connections each event loop has yet to take. */
+    private final AcceptGate acceptGate = new AcceptGate();
 
     NettyListener(int port, SSLFactory sslFactory) throws IOException {
       this.sslFactory = sslFactory;
@@ -1922,6 +1934,8 @@ public abstract class Server {
                 () -> new NioServerSocketChannel(acceptChannel))
             // accept nothing until start(), like the NIO listener
             .option(ChannelOption.AUTO_READ, false)
+            // runs before the bootstrap hands each connection to a loop
+            .handler(acceptGate)
             .childOption(ChannelOption.TCP_NODELAY, tcpNoDelay)
             .childOption(ChannelOption.SO_KEEPALIVE, true)
             .childHandler(new ChannelInitializer<io.netty.channel.Channel>() {
@@ -1982,6 +1996,9 @@ public abstract class Server {
     /** Set up the pipeline for an accepted connection. */
     void initConnectionPipeline(io.netty.channel.Channel ch)
         throws IOException, GeneralSecurityException {
+      // This runs on the connection's loop when it takes the connection up,
+      // as a Reader does when it takes one from its pendingConnections.
+      acceptGate.takenUp(ch);
       if (sslFactory != null) {
         // The engine's protocols, cipher suites and client-auth setting come
         // from ssl-server.xml via SSLFactory. All TLS work is the JDK's.
@@ -2011,6 +2028,9 @@ public abstract class Server {
     @Override
     public void doStop() {
       serverChannel.close().awaitUninterruptibly();
+      if (!acceptGroup.isShuttingDown()) {  // stop() may be called twice
+        acceptGroup.submit(acceptGate::closeHeld).awaitUninterruptibly();
+      }
       connectionManager.stopIdleScan();
       connectionManager.closeAll();
       acceptGroup.shutdownGracefully(0, 2, TimeUnit.SECONDS);
@@ -2033,6 +2053,165 @@ public abstract class Server {
     public void setIsAuxiliary() {
       this.isOnAuxiliaryPort = true;
     }
+
+    /**
+     * The Netty form of the Readers' pendingConnections queues
+     * (ipc.server.read.connection-queue.size, HADOOP-9956).
+     * <p>
+     * With NIO, the Listener puts each accepted connection on its Reader's
+     * bounded queue. While a Reader is busy, for example blocked in
+     * callQueue.put(), its queue fills and the Listener blocks in put(), so
+     * it stops accepting and new connections wait in the listen backlog.
+     * <p>
+     * Netty instead queues a registration task on the chosen event loop for
+     * each accepted connection, with no limit, and keeps accepting. This
+     * handler sits on the server channel ahead of the bootstrap's acceptor.
+     * It counts, for each loop, the connections handed to it that it has
+     * not yet taken up. When the count reaches the limit it stops accepting
+     * (AUTO_READ off) and holds any connections already accepted in the
+     * same read, as the blocked Listener holds the one it is putting. When
+     * that loop takes a connection up, the held ones are handed on and
+     * accepting resumes.
+     * <p>
+     * Everything but {@link #registered} runs on the accept thread.
+     */
+    private final class AcceptGate extends ChannelInboundHandlerAdapter {
+      private final int limit = readerPendingConnectionQueue;
+      private final Map<EventLoop, AtomicInteger> pending =
+          new ConcurrentHashMap<>();
+      /** Accepted but not handed to a loop, because the gate is closed. */
+      private final ArrayDeque<io.netty.channel.Channel> held =
+          new ArrayDeque<>();
+      private ChannelHandlerContext ctx;
+      /** The loop whose count closed the gate, or null when open. */
+      private volatile EventLoop blockedOn;
+
+      AcceptGate() {
+        if (limit <= 0) {
+          // LinkedBlockingQueue rejects this for the NIO Readers, too
+          throw new IllegalArgumentException(CommonConfigurationKeys
+              .IPC_SERVER_RPC_READ_CONNECTION_QUEUE_SIZE_KEY
+              + " must be greater than 0, not " + limit);
+        }
+      }
+
+      private AtomicInteger pendingFor(EventLoop loop) {
+        return pending.computeIfAbsent(loop, l -> new AtomicInteger());
+      }
+
+      @Override
+      public void handlerAdded(ChannelHandlerContext context) {
+        this.ctx = context;
+      }
+
+      @Override
+      public void channelRead(ChannelHandlerContext context, Object msg) {
+        io.netty.channel.Channel child = (io.netty.channel.Channel) msg;
+        if (blockedOn != null) {
+          held.add(child);
+        } else {
+          handOn(child);
+        }
+      }
+
+      /** Pass a connection to the acceptor, which picks a loop for it. */
+      private void handOn(io.netty.channel.Channel child) {
+        Attribute<Object> state = child.attr(ACCEPT_GATE_STATE);
+        state.set(HANDING_ON);
+        ctx.fireChannelRead(child);
+        EventLoop loop;
+        try {
+          // register() has chosen the channel's loop by the time it returns
+          loop = child.eventLoop();
+        } catch (IllegalStateException e) {
+          return;  // the acceptor could not register it, and closed it
+        }
+        // The loop may already have taken it up (state TAKEN_UP); then
+        // there is nothing to count.
+        if (!state.compareAndSet(HANDING_ON, loop)) {
+          return;
+        }
+        // a connection closed before its loop takes it up must not stay
+        // counted; takenUp() counts each connection down once
+        child.closeFuture().addListener(f -> takenUp(child));
+        if (pendingFor(loop).incrementAndGet() >= limit) {
+          blockedOn = loop;
+          ctx.channel().config().setAutoRead(false);
+          LOG.debug("Pausing accept: {} connections waiting for {}", limit,
+              loop);
+          // the loop may have caught up before blockedOn was set
+          maybeResume(loop);
+        }
+      }
+
+      /**
+       * Called on a loop as it takes up a connection, or when a counted
+       * connection closes; only the first call counts it down.
+       */
+      void takenUp(io.netty.channel.Channel child) {
+        Object was = child.attr(ACCEPT_GATE_STATE).getAndSet(TAKEN_UP);
+        if (!(was instanceof EventLoop)) {
+          return;  // not counted yet (handOn will see TAKEN_UP), or done
+        }
+        EventLoop loop = (EventLoop) was;
+        pendingFor(loop).decrementAndGet();
+        if (blockedOn == loop) {
+          ctx.executor().execute(() -> maybeResume(loop));
+        }
+      }
+
+      private void maybeResume(EventLoop loop) {
+        if (blockedOn != loop || pendingFor(loop).get() >= limit) {
+          return;
+        }
+        blockedOn = null;
+        while (blockedOn == null && !held.isEmpty()) {
+          handOn(held.poll());
+        }
+        if (blockedOn == null && running && ctx.channel().isOpen()) {
+          LOG.debug("Resuming accept");
+          ctx.channel().config().setAutoRead(true);
+        }
+      }
+
+      /** Close the connections that were never handed to a loop. */
+      void closeHeld() {
+        io.netty.channel.Channel child;
+        while ((child = held.poll()) != null) {
+          child.close();
+        }
+      }
+
+      /** Connections handed to a loop that it has not yet taken up. */
+      int pendingConnections() {
+        int n = 0;
+        for (AtomicInteger p : pending.values()) {
+          n += p.get();
+        }
+        return n;
+      }
+    }
+  }
+
+  /**
+   * For a connection accepted by a Netty listener, see AcceptGate:
+   * HANDING_ON while the gate hands it to a loop, then the EventLoop it is
+   * counted against, then TAKEN_UP once that loop takes it up or it closes.
+   */
+  private static final AttributeKey<Object> ACCEPT_GATE_STATE =
+      AttributeKey.valueOf(Server.class, "acceptGateState");
+  private static final Object HANDING_ON = new Object();
+  private static final Object TAKEN_UP = new Object();
+
+  /**
+   * Connections the main Netty listener has handed to its event loops that
+   * they have not yet taken up; 0 for the NIO listener.
+   */
+  @VisibleForTesting
+  int getNettyPendingConnections() {
+    Listener l = listener;
+    return l instanceof NettyListener
+        ? ((NettyListener) l).acceptGate.pendingConnections() : 0;
   }
 
   /** A Netty thread factory that remembers its threads. */

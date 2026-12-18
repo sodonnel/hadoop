@@ -543,6 +543,93 @@ public class TestRpcNetty extends TestRpcBase {
     }
   }
 
+  /**
+   * ipc.server.read.connection-queue.size: while a reader is blocked (here
+   * in callQueue.put()), at most that many new connections are accepted
+   * for it, and the rest wait in the listen backlog until it catches up.
+   * For NIO the Listener blocks putting to the Reader's queue; for Netty
+   * the AcceptGate stops accepting. Run with both listeners; with Netty,
+   * also check the number handed to the blocked loop.
+   */
+  @Test
+  public void testConnectionQueueLimitWhileReaderBlocked() throws Exception {
+    final int queueSize = 2;
+    final int newConnections = 6;
+    for (boolean netty : new boolean[] {false, true}) {
+      Configuration c = newConf();
+      c.setBoolean(CommonConfigurationKeys.IPC_SERVER_NETTY_ENABLED_KEY, netty);
+      c.setInt(CommonConfigurationKeys.IPC_SERVER_RPC_READ_THREADS_KEY, 1);
+      c.setInt(
+          CommonConfigurationKeys.IPC_SERVER_RPC_READ_CONNECTION_QUEUE_SIZE_KEY,
+          queueSize);
+      // one handler with a queue of one call
+      c.setInt(CommonConfigurationKeys.IPC_SERVER_HANDLER_QUEUE_SIZE_KEY, 1);
+      RPC.Server server = newServerBuilder(c).setNumHandlers(1).build();
+      server.start();
+      boolean usesNetty = countThreadsNamed(
+          "IPC Server netty acceptor on port " + server.getPort()) > 0;
+      final String reader = usesNetty
+          ? "IPC Server netty reader on port " + server.getPort()
+          // named after the configured port, here 0
+          : "Socket Reader #1 for port ";
+      final TestRpcService proxy = getClient(localhost(server.getPort()), c);
+      ExecutorService pool = Executors.newFixedThreadPool(3);
+      List<Socket> sockets = new ArrayList<>();
+      try {
+        // one call in the handler, one in the queue, one blocks the reader
+        // until the first ends
+        List<Future<?>> calls = new ArrayList<>();
+        for (int i = 0; i < 3; i++) {
+          calls.add(pool.submit(() -> {
+            proxy.sleep(null, newSleepRequest(3000));
+            return null;
+          }));
+        }
+        GenericTestUtils.waitFor(() -> isBlockedInCallQueuePut(reader),
+            50, 20000);
+        // TCP connects complete from the listen backlog even when the
+        // server does not accept them
+        for (int i = 0; i < newConnections; i++) {
+          sockets.add(new Socket("localhost", server.getPort()));
+        }
+        if (usesNetty) {
+          GenericTestUtils.waitFor(
+              () -> server.getNettyPendingConnections() >= queueSize,
+              20, 5000);
+          Thread.sleep(500);
+          assertEquals(queueSize, server.getNettyPendingConnections(),
+              "connections handed to the blocked event loop");
+        }
+        // when the first call ends, the reader puts the third and is free
+        calls.get(0).get(30, TimeUnit.SECONDS);
+        // once the reader catches up, every connection is taken up
+        GenericTestUtils.waitFor(
+            () -> server.getNumOpenConnections() == 1 + newConnections,
+            50, 20000);
+        assertEquals(0, server.getNettyPendingConnections());
+      } finally {
+        for (Socket sock : sockets) {
+          sock.close();
+        }
+        pool.shutdownNow();
+        RPC.stopProxy(proxy);
+        server.stop();
+      }
+    }
+  }
+
+  @Test
+  public void testConnectionQueueSizeMustBePositive() throws Exception {
+    Configuration c = newConf();
+    c.setInt(
+        CommonConfigurationKeys.IPC_SERVER_RPC_READ_CONNECTION_QUEUE_SIZE_KEY,
+        0);
+    IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+        () -> newServerBuilder(c).build());
+    assertTrue(e.getMessage().contains(CommonConfigurationKeys
+        .IPC_SERVER_RPC_READ_CONNECTION_QUEUE_SIZE_KEY), e.getMessage());
+  }
+
   /** Stopping the server closes connections and ends the Netty threads. */
   @Test
   public void testStopReleasesThreads() throws Exception {
