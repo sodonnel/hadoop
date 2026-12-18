@@ -35,6 +35,8 @@ import org.apache.hadoop.fs.CommonConfigurationKeys;
 import org.apache.hadoop.fs.CommonConfigurationKeysPublic;
 import org.apache.hadoop.fs.FileUtil;
 import org.apache.hadoop.io.Text;
+import org.apache.hadoop.ipc.protobuf.TestProtos;
+import org.apache.hadoop.ipc.protobuf.TestRpcServiceProtos;
 import org.apache.hadoop.security.SaslRpcServer.AuthMethod;
 import org.apache.hadoop.security.SecurityUtil;
 import org.apache.hadoop.security.UserGroupInformation;
@@ -42,6 +44,7 @@ import org.apache.hadoop.security.ssl.KeyStoreTestUtil;
 import org.apache.hadoop.security.ssl.SSLFactory;
 import org.apache.hadoop.security.token.Token;
 import org.apache.hadoop.test.GenericTestUtils;
+import org.apache.hadoop.thirdparty.protobuf.RpcController;
 import org.apache.hadoop.thirdparty.protobuf.ServiceException;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -148,6 +151,77 @@ public class TestRpcNettyTlsSaslQop extends TestRpcBase {
     } finally {
       server.stop();
     }
+  }
+
+  /**
+   * Call a server's auxiliary port with a token.
+   * @return what Server.getAuxiliaryPortEstablishedQOP() gave the call, as
+   * a string.
+   */
+  private String auxiliaryPortQop(Configuration serverConf,
+      Configuration clientConf) throws Exception {
+    TestTokenSecretManager sm = new TestTokenSecretManager();
+    PBServerImpl impl = new PBServerImpl() {
+      @Override
+      public TestProtos.EchoResponseProto echo(RpcController unused,
+          TestProtos.EchoRequestProto request) {
+        return newEchoResponse(
+            String.valueOf(Server.getAuxiliaryPortEstablishedQOP()));
+      }
+    };
+    final RPC.Server server = new RPC.Builder(serverConf)
+        .setProtocol(TestRpcService.class)
+        .setInstance(TestRpcServiceProtos.TestProtobufRpcProto
+            .newReflectiveBlockingService(impl))
+        .setBindAddress(ADDRESS).setPort(PORT).setNumHandlers(1)
+        .setSecretManager(sm).build();
+    server.addAuxiliaryListener(0);
+    server.start();
+    final InetSocketAddress address = new InetSocketAddress("localhost",
+        server.getAuxiliaryListenerAddresses().iterator().next().getPort());
+    UserGroupInformation user =
+        UserGroupInformation.createRemoteUser("user" + users++);
+    Token<TestTokenIdentifier> token = new Token<>(
+        new TestTokenIdentifier(new Text(user.getUserName())), sm);
+    SecurityUtil.setTokenService(token, address);
+    user.addToken(token);
+    try {
+      return user.doAs((PrivilegedExceptionAction<String>) () -> {
+        TestRpcService proxy = null;
+        try {
+          proxy = getClient(address, clientConf);
+          return convert(proxy.echo(null, newEchoRequest("qop")));
+        } finally {
+          stop(null, proxy);
+        }
+      });
+    } finally {
+      server.stop();
+    }
+  }
+
+  /**
+   * Server.getAuxiliaryPortEstablishedQOP() is passed on as the protection
+   * for connections without TLS (HDFS data transfer, with
+   * dfs.namenode.send.qop.enabled). On a TLS port the QOP is
+   * authentication only because of TLS, so it must not be reported, or
+   * those connections would lose their protection.
+   */
+  @Test
+  public void testAuxiliaryPortQopNotReportedOverTls() throws Exception {
+    Configuration tlsAux = newConf(false, PRIVACY);
+    tlsAux.setBoolean(
+        CommonConfigurationKeys.IPC_SERVER_TLS_AUXILIARY_ENABLED_KEY, true);
+    assertEquals("null", auxiliaryPortQop(tlsAux, newConf(true, PRIVACY)));
+
+    // SASL wrap kept on TLS: the QOP is the one configured
+    tlsAux.setBoolean(
+        CommonConfigurationKeys.IPC_SERVER_TLS_SASL_WRAP_ENABLED_KEY, true);
+    assertEquals(AUTH_CONF, auxiliaryPortQop(tlsAux, newConf(true, PRIVACY)));
+
+    // no TLS: reported as before
+    assertEquals(AUTH_CONF, auxiliaryPortQop(newConf(false, PRIVACY),
+        newConf(false, PRIVACY)));
   }
 
   /** Over TLS, SASL only authenticates, whatever hadoop.rpc.protection. */

@@ -443,6 +443,14 @@ public abstract class Server {
     }
     RpcCall rpcCall = (RpcCall)call;
     if (rpcCall.connection.isOnAuxiliaryPort()) {
+      if (rpcCall.connection.isSaslWrapLeftToTls()) {
+        // The QOP is authentication only because TLS protects the
+        // connection, not because that is the protection wanted. The
+        // caller passes this QOP on as the protection for other
+        // connections, such as HDFS data transfer, that have no TLS, so
+        // do not report it: they then keep their own configuration.
+        return null;
+      }
       return rpcCall.connection.getEstablishedQOP();
     } else {
       // Not sending back QOP for primary port
@@ -2862,6 +2870,14 @@ public abstract class Server {
     }
 
     /**
+     * @return true if this connection negotiates SASL authentication only,
+     * whatever hadoop.rpc.protection says, because TLS protects it.
+     */
+    boolean isSaslWrapLeftToTls() {
+      return isTls() && !tlsSaslWrap;
+    }
+
+    /**
      * Send a response. Calls arrive in the order responses must be sent;
      * SASL wrapping, if used, must be applied in that same order.
      */
@@ -3406,7 +3422,7 @@ public abstract class Server {
         throws IOException, InterruptedException {
       Map<String,?> saslProps =
                   saslPropsResolver.getServerProperties(addr, ingressPort);
-      if (isTls() && !tlsSaslWrap) {
+      if (isSaslWrapLeftToTls()) {
         // TLS already gives this connection integrity and privacy. Offer
         // SASL authentication only, so that responses are not wrapped and
         // the traffic is not encrypted a second time.
