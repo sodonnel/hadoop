@@ -1824,8 +1824,10 @@ public class TestRPC extends TestRpcBase {
 
   @Test
   public void testServerNameFromClass() {
+    // TestRPC.class, not getClass(): subclasses such as
+    // TestRPCWithNettyServer run this test too
     assertEquals("TestRPC",
-        RPC.Server.serverNameFromClass(this.getClass()));
+        RPC.Server.serverNameFromClass(TestRPC.class));
     assertEquals("TestClass",
         RPC.Server.serverNameFromClass(TestRPC.TestClass.class));
 

@@ -41,11 +41,4 @@ public class TestRPCWithNettyServer extends TestRPC {
   @Disabled("NIO listener internals: Reader thread class")
   public void testStopsAllThreads() {
   }
-
-  /** Expects this.getClass() to be TestRPC; unrelated to the listener. */
-  @Override
-  @Test
-  @Disabled("asserts the test class's own name")
-  public void testServerNameFromClass() {
-  }
 }
