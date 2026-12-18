@@ -28,22 +28,30 @@ import org.apache.commons.cli.Options;
 import org.apache.commons.cli.ParseException;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.CommonConfigurationKeys;
+import org.apache.hadoop.fs.FileUtil;
 import org.apache.hadoop.ipc.RPC.Server;
 import org.apache.hadoop.ipc.protobuf.TestProtos.EchoRequestProto;
 import org.apache.hadoop.ipc.protobuf.TestProtos.EchoResponseProto;
 import org.apache.hadoop.ipc.protobuf.TestRpcServiceProtos.TestProtobufRpcProto;
 import org.apache.hadoop.net.NetUtils;
 import org.apache.hadoop.security.UserGroupInformation;
+import org.apache.hadoop.security.ssl.KeyStoreTestUtil;
+import org.apache.hadoop.security.ssl.SSLFactory;
 import org.apache.hadoop.test.MultithreadedTestUtil;
 import org.apache.hadoop.test.MultithreadedTestUtil.TestContext;
 import org.apache.hadoop.util.Tool;
 import org.apache.hadoop.util.ToolRunner;
 
+import java.io.File;
 import java.io.IOException;
 import java.lang.management.ManagementFactory;
 import java.lang.management.ThreadMXBean;
 import java.net.InetSocketAddress;
+import java.nio.file.Files;
 import java.security.PrivilegedExceptionAction;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -65,6 +73,7 @@ public class RPCCallBenchmark extends TestRpcBase implements Tool {
     private int port = 0;
     public int secondsToRun = 15;
     private int msgSize = 1024;
+    private boolean tls = false;
     public Class<? extends RpcEngine> rpcEngine =
         ProtobufRpcEngine2.class;
     
@@ -155,6 +164,15 @@ public class RPCCallBenchmark extends TestRpcBase implements Tool {
           .build());
       
       opts.addOption(
+          Option.builder()
+          .longOpt("tls")
+          .hasArg(false)
+          .desc("use TLS between client and server, with generated test"
+              + " certificates for localhost, so use -h localhost"
+              + " (HADOOP-15977 prototype)")
+          .build());
+
+      opts.addOption(
           Option.builder("?")
           .longOpt("help")
           .hasArg(false)
@@ -197,6 +215,9 @@ public class RPCCallBenchmark extends TestRpcBase implements Tool {
       if (line.hasOption('h')) {
         host = line.getOptionValue('h');
       }
+      if (line.hasOption("tls")) {
+        tls = true;
+      }
       if (line.hasOption('e')) {
         String eng = line.getOptionValue('e');
         if ("protobuf".equals(eng)) {
@@ -228,7 +249,8 @@ public class RPCCallBenchmark extends TestRpcBase implements Tool {
       return "rpcEngine=" + rpcEngine + "\nserverThreads=" + serverThreads
           + "\nserverReaderThreads=" + serverReaderThreads + "\nclientThreads="
           + clientThreads + "\nhost=" + host + "\nport=" + getPort()
-          + "\nsecondsToRun=" + secondsToRun + "\nmsgSize=" + msgSize;
+          + "\nsecondsToRun=" + secondsToRun + "\nmsgSize=" + msgSize
+          + "\ntls=" + tls;
     }
   }
 
@@ -259,6 +281,49 @@ public class RPCCallBenchmark extends TestRpcBase implements Tool {
     return server;
   }
   
+  /**
+   * The server's I/O threads: the NIO listener, readers and responder, or
+   * the Netty acceptor and event loops. With NIO most response writes are
+   * done by the handlers; with Netty they are done by the event loops, so
+   * both sets are needed to compare the two.
+   */
+  private static List<Thread> getServerIoThreads() {
+    List<Thread> io = new ArrayList<>();
+    for (Thread t : Thread.getAllStackTraces().keySet()) {
+      String n = t.getName();
+      if (n.startsWith("Socket Reader #")
+          || n.startsWith("IPC Server listener on")
+          || n.startsWith("IPC Server Responder")
+          || n.startsWith("IPC Server netty")) {
+        io.add(t);
+      }
+    }
+    return io;
+  }
+
+  /** Generate test certificates and turn on TLS on both sides. */
+  private File setupTls() throws Exception {
+    File keystores = Files.createTempDirectory("rpc-bench-tls").toFile();
+    String sslConfDir = KeyStoreTestUtil.getClasspathDir(
+        RPCCallBenchmark.class);
+    Configuration sslKeys = new Configuration(false);
+    KeyStoreTestUtil.setupSSLConfig(keystores.getAbsolutePath(), sslConfDir,
+        sslKeys, false);
+    for (Map.Entry<String, String> e : sslKeys) {
+      conf.set(e.getKey(), e.getValue());
+    }
+    conf.setIfUnset(SSLFactory.SSL_ENABLED_PROTOCOLS_KEY, "TLSv1.3,TLSv1.2");
+    conf.setBoolean(CommonConfigurationKeys.IPC_SERVER_TLS_ENABLED_KEY, true);
+    conf.setBoolean(CommonConfigurationKeys.IPC_CLIENT_TLS_ENABLED_KEY, true);
+    return keystores;
+  }
+
+  private void cleanupTls(File keystores) throws Exception {
+    KeyStoreTestUtil.cleanupSSLConfig(keystores.getAbsolutePath(),
+        KeyStoreTestUtil.getClasspathDir(RPCCallBenchmark.class));
+    FileUtil.fullyDelete(keystores);
+  }
+
   private long getTotalCpuTime(Iterable<? extends Thread> threads) {
     long total = 0;
     for (Thread t : threads) {
@@ -278,8 +343,10 @@ public class RPCCallBenchmark extends TestRpcBase implements Tool {
     // Set RPC engine to the configured RPC engine
     RPC.setProtocolEngine(conf, TestRpcService.class, opts.rpcEngine);
 
-    Server server = startServer(opts);
+    File tlsKeystores = opts.tls ? setupTls() : null;
+    Server server = null;
     try {
+      server = startServer(opts);
       
       TestContext ctx = setupClientTestContext(opts);
       if (ctx != null) {
@@ -307,8 +374,10 @@ public class RPCCallBenchmark extends TestRpcBase implements Tool {
             (totalCalls * 1000000000)/(veryEnd - veryStart);
           long cpuNanosClient = getTotalCpuTime(ctx.getTestThreads());
           long cpuNanosServer = -1;
+          long cpuNanosServerIo = -1;
           if (server != null) {
             cpuNanosServer = getTotalCpuTime(server.getHandlers());
+            cpuNanosServerIo = getTotalCpuTime(getServerIoThreads());
           }
           System.out.println("====== Results ======");
           System.out.println("Options:\n" + opts);
@@ -318,6 +387,10 @@ public class RPCCallBenchmark extends TestRpcBase implements Tool {
           if (server != null) {
             System.out.println("CPU time per call on server: " +
                 (cpuNanosServer / totalCalls) + " ns");
+            System.out.println("CPU time per call on server I/O threads: " +
+                (cpuNanosServerIo / totalCalls) + " ns");
+            System.out.println("CPU time per call on server, all: " +
+                ((cpuNanosServer + cpuNanosServerIo) / totalCalls) + " ns");
           }
         } else {
           System.out.println("No calls!");
@@ -332,6 +405,9 @@ public class RPCCallBenchmark extends TestRpcBase implements Tool {
     } finally {
       if (server != null) {
         server.stop();
+      }
+      if (tlsKeystores != null) {
+        cleanupTls(tlsKeystores);
       }
     }
     

@@ -19,6 +19,7 @@ package org.apache.hadoop.ipc;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
+import org.apache.hadoop.fs.CommonConfigurationKeys;
 import org.apache.hadoop.util.ToolRunner;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -36,6 +37,24 @@ public class TestRPCCallBenchmark {
       "--time", "5",
       "--serverReaderThreads", "4",
       "--messageSize", "1024",
+      "--engine", "protobuf"});
+    assertEquals(0, rc);
+  }
+
+  @Test
+  @Timeout(value = 30)
+  public void testBenchmarkWithNettyAndTls() throws Exception {
+    int rc = ToolRunner.run(new RPCCallBenchmark(),
+        new String[] {
+      "-D" + CommonConfigurationKeys.IPC_SERVER_NETTY_ENABLED_KEY + "=true",
+      "-D" + CommonConfigurationKeys.IPC_SERVER_NETTY_EVENT_LOOP_THREADS_KEY
+          + "=2",
+      "--clientThreads", "10",
+      "--serverThreads", "10",
+      "--time", "3",
+      "--messageSize", "1024",
+      "--host", "localhost",
+      "--tls",
       "--engine", "protobuf"});
     assertEquals(0, rc);
   }
