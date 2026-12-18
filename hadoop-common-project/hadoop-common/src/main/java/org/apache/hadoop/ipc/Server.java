@@ -99,7 +99,6 @@ import io.netty.channel.WriteBufferWaterMark;
 import io.netty.channel.nio.NioEventLoopGroup;
 import io.netty.channel.socket.nio.NioServerSocketChannel;
 import io.netty.handler.ssl.SslHandler;
-import io.netty.handler.timeout.WriteTimeoutHandler;
 import io.netty.util.Attribute;
 import io.netty.util.AttributeKey;
 import io.netty.util.concurrent.DefaultThreadFactory;
@@ -2115,12 +2114,6 @@ public abstract class Server {
             ? new SslHandler(engine, false, handshakeExecutor)
             : new SslHandler(engine));
       }
-      // Like the Responder's purge: close the connection if a response
-      // cannot be sent within ipc.server.purge.interval, so a client that
-      // stops reading cannot hold server memory forever. Placed after TLS,
-      // so it times whole responses rather than TLS records.
-      ch.pipeline().addLast("writeTimeout",
-          new WriteTimeoutHandler(purgeIntervalNanos, TimeUnit.NANOSECONDS));
       ch.pipeline().addLast(new NettyRpcHandler(listenPort, isOnAuxiliaryPort,
           maxQueuedResponseBytes));
     }
@@ -3991,6 +3984,17 @@ public abstract class Server {
      * the last one; only touched on the event loop.
      */
     private boolean flushQueued;
+    /**
+     * Responses written to the channel and not yet sent, oldest first;
+     * only touched on the event loop.
+     */
+    private final ArrayDeque<RpcCall> unsent = new ArrayDeque<>();
+    /**
+     * The pending check for a response that has been unsent for too long,
+     * or null. Set on the event loop; cancelled by whichever thread closes
+     * the connection.
+     */
+    private volatile java.util.concurrent.ScheduledFuture<?> purgeCheck;
     /** Bytes being processed; only touched on the event loop. */
     private ByteBuf input;
     private final ReadableByteChannel readChannel = new ReadableByteChannel() {
@@ -4132,7 +4136,18 @@ public abstract class Server {
       final int length = call.rpcResponse.remaining();
       ByteBuf out = Unpooled.wrappedBuffer(call.rpcResponse);
       call.rpcResponse = null;
+      call.responseTimestampNanos = Time.monotonicNowNanos();
+      unsent.add(call);
+      if (purgeCheck == null) {
+        schedulePurgeCheck(purgeIntervalNanos);
+      }
       channel.write(out).addListener(f -> {
+        // responses complete in the order written, so it is the first
+        if (unsent.peek() == call) {
+          unsent.poll();
+        } else {
+          unsent.remove(call);
+        }
         call.connection.decRpcCount();
         if (f.isSuccess()) {
           rpcMetrics.incrSentBytes(length);
@@ -4143,6 +4158,45 @@ public abstract class Server {
         }
       });
       queueFlush();
+    }
+
+    /**
+     * Like the Responder's purge: close the connection if a response cannot
+     * be sent within ipc.server.purge.interval, so that a client that stops
+     * reading cannot hold server memory forever.
+     * <p>
+     * One check is scheduled for a connection, when it writes a response
+     * and has none scheduled, rather than a timer for every response. When
+     * it runs it looks at the oldest unsent response and closes the
+     * connection, or schedules itself for when that response will be due,
+     * or, if nothing is unsent, leaves the next write to schedule it. A
+     * busy connection therefore schedules one timer in each purge
+     * interval.
+     */
+    private void schedulePurgeCheck(long delayNanos) {
+      try {
+        purgeCheck = channel.eventLoop().schedule(this::purgeUnsent,
+            delayNanos, TimeUnit.NANOSECONDS);
+      } catch (RejectedExecutionException e) {
+        purgeCheck = null;  // the loop is shutting down
+      }
+    }
+
+    private void purgeUnsent() {
+      purgeCheck = null;
+      RpcCall oldest = unsent.peek();
+      if (oldest == null || closed) {
+        return;
+      }
+      long age = Time.monotonicNowNanos() - oldest.responseTimestampNanos;
+      if (age < purgeIntervalNanos) {
+        schedulePurgeCheck(purgeIntervalNanos - age);
+        return;
+      }
+      LOG.info("{}: closing connection {}: a response has been unsent for"
+          + " {} ms", Thread.currentThread().getName(), this,
+          TimeUnit.NANOSECONDS.toMillis(age));
+      closeConnection(this);
     }
 
     /**
@@ -4180,6 +4234,10 @@ public abstract class Server {
       // other thread the close is queued to the loop behind that flush.
       if (channel.eventLoop().inEventLoop() && flushQueued) {
         flush();
+      }
+      java.util.concurrent.ScheduledFuture<?> check = purgeCheck;
+      if (check != null) {
+        check.cancel(false);
       }
       channel.close();
     }
