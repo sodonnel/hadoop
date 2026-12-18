@@ -248,6 +248,43 @@ public class TestRpcNetty extends TestRpcBase {
         e.getMessage());
   }
 
+  /** SO_SNDBUF of a connection to a server given setSocketSendBufSize(). */
+  private int connectionSendBuffer(boolean netty, int size) throws Exception {
+    Configuration c = newConf();
+    c.setBoolean(CommonConfigurationKeys.IPC_SERVER_NETTY_ENABLED_KEY, netty);
+    RPC.Server server = newServerBuilder(c).build();
+    if (size != 0) {
+      // as its callers do, after the server and its listener are built
+      server.setSocketSendBufSize(size);
+    }
+    server.start();
+    TestRpcService proxy = null;
+    try {
+      proxy = getClient(localhost(server.getPort()), c);
+      assertEcho(proxy, "send buffer");
+      int[] sizes = server.getConnectionSendBufferSizes();
+      assertEquals(1, sizes.length);
+      return sizes[0];
+    } finally {
+      stop(server, proxy);
+    }
+  }
+
+  /**
+   * Server.setSocketSendBufSize() sets SO_SNDBUF on accepted connections
+   * with both listeners. The OS may round the value, so the Netty listener
+   * is compared with the NIO listener given the same setting.
+   */
+  @Test
+  public void testSocketSendBufferSize() throws Exception {
+    final int size = 16 * 1024;
+    int nioDefault = connectionSendBuffer(false, 0);
+    int nioConfigured = connectionSendBuffer(false, size);
+    assumeTrue(nioDefault != nioConfigured,
+        "the OS gives 16k and the default the same buffer");
+    assertEquals(nioConfigured, connectionSendBuffer(true, size));
+  }
+
   /** With the switch off the built-in NIO listener is used. */
   @Test
   public void testSwitchOffUsesNioListener() throws Exception {

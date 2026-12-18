@@ -1570,6 +1570,17 @@ public abstract class Server {
         StandardSocketOptions.SO_RCVBUF);
   }
 
+  /** SO_SNDBUF of each open connection. */
+  @VisibleForTesting
+  int[] getConnectionSendBufferSizes() throws IOException {
+    Connection[] open = connectionManager.toArray();
+    int[] sizes = new int[open.length];
+    for (int i = 0; i < open.length; i++) {
+      sizes[i] = open[i].getSendBufferSize();
+    }
+    return sizes;
+  }
+
   /**
    * Apply ipc.server.socket.recv.buffer.size to a listening socket.
    * Accepted connections inherit it. It must be set before bind(): the TCP
@@ -1979,9 +1990,6 @@ public abstract class Server {
                 initConnectionPipeline(ch);
               }
             });
-        if (socketSendBufferSize != 0) {
-          bootstrap.childOption(ChannelOption.SO_SNDBUF, socketSendBufferSize);
-        }
         if (maxQueuedResponseBytes > 0) {
           // the channel turns unwritable once this much output is queued
           int high = (int) Math.min(Integer.MAX_VALUE, maxQueuedResponseBytes);
@@ -2033,6 +2041,17 @@ public abstract class Server {
       // This runs on the connection's loop when it takes the connection up,
       // as a Reader does when it takes one from its pendingConnections.
       acceptGate.takenUp(ch);
+      // Read for each connection, as NioConnection does, and not when the
+      // listener is built: setSocketSendBufSize() can only be called after
+      // the server, and so its listener, has been constructed.
+      if (socketSendBufferSize != 0) {
+        try {
+          ch.config().setOption(ChannelOption.SO_SNDBUF, socketSendBufferSize);
+        } catch (RuntimeException e) {
+          LOG.warn("Connection: unable to set socket send buffer size to "
+              + socketSendBufferSize);
+        }
+      }
       if (sslFactory != null) {
         // The engine's protocols, cipher suites and client-auth setting come
         // from ssl-server.xml via SSLFactory. All TLS work is the JDK's.
@@ -2780,6 +2799,9 @@ public abstract class Server {
 
     /** Close the transport. Called with this connection's lock held. */
     abstract void closeTransport();
+
+    /** @return SO_SNDBUF of the connection's socket. */
+    abstract int getSendBufferSize() throws IOException;
 
     @Override
     public String toString() {
@@ -3847,6 +3869,11 @@ public abstract class Server {
     }
 
     @Override
+    int getSendBufferSize() throws IOException {
+      return socket.getSendBufferSize();
+    }
+
+    @Override
     void closeTransport() {
       if (!channel.isOpen())
         return;
@@ -4007,6 +4034,11 @@ public abstract class Server {
     @Override
     void closeTransport() {
       channel.close();
+    }
+
+    @Override
+    int getSendBufferSize() {
+      return channel.config().getOption(ChannelOption.SO_SNDBUF);
     }
   }
 
