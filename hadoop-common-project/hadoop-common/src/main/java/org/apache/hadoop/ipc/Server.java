@@ -4370,7 +4370,15 @@ public abstract class Server {
     }
 
     // Start the listener here and let it bind to the port
-    listener = createListener(port, tlsOnMainPort);
+    try {
+      listener = createListener(port, tlsOnMainPort);
+    } catch (IOException | RuntimeException e) {
+      // for example the port is in use; stop() will never be called
+      if (tlsFactory != null) {
+        tlsFactory.destroy();
+      }
+      throw e;
+    }
     // set the server port to the default listener port.
     this.port = listener.getAddress().getPort();
     connectionManager = new ConnectionManager();
