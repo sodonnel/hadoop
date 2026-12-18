@@ -41,6 +41,9 @@ public final class NettyServerTestUtil {
 
   public static void enable() {
     Configuration.addDefaultResource("ipc-server-netty.xml");
+    // before any Netty buffer is created; the subclass's
+    // @ExtendWith(NettyLeakCheck.class) then checks for leaks
+    NettyLeakCheck.install();
   }
 
   /** Check that a server built from a default Configuration uses Netty. */

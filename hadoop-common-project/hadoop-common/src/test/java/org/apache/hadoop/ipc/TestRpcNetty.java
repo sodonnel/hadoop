@@ -48,6 +48,7 @@ import org.apache.hadoop.test.GenericTestUtils;
 import org.apache.hadoop.thirdparty.protobuf.ServiceException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -56,7 +57,13 @@ import org.slf4j.LoggerFactory;
  * The client is the unchanged RPC client.
  */
 @Timeout(value = 120, unit = TimeUnit.SECONDS)
+@ExtendWith(NettyLeakCheck.class)
 public class TestRpcNetty extends TestRpcBase {
+  static {
+    // before any Netty buffer is created; see NettyLeakCheck
+    NettyLeakCheck.install();
+  }
+
   private static final Logger LOG =
       LoggerFactory.getLogger(TestRpcNetty.class);
 

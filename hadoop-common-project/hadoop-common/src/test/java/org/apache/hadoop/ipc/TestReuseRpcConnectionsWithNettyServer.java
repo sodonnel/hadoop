@@ -19,11 +19,13 @@
 package org.apache.hadoop.ipc;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 
 /**
  * Runs all of {@link TestReuseRpcConnections} with the PROTOTYPE Netty server listener
  * (ipc.server.netty.enabled=true); see {@link NettyServerTestUtil}.
  */
+@ExtendWith(NettyLeakCheck.class)
 public class TestReuseRpcConnectionsWithNettyServer extends TestReuseRpcConnections {
   static {
     NettyServerTestUtil.enable();
