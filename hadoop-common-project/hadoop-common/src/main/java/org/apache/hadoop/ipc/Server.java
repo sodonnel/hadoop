@@ -2336,7 +2336,12 @@ public abstract class Server {
     public void channelRead(ChannelHandlerContext ctx, Object msg) {
       ByteBuf buf = (ByteBuf) msg;
       NettyConnection c = connection;
-      if (c == null) {
+      // A connection can be closed with more of its bytes still to arrive
+      // here: the rest of what one read or one TLS decode produced, or
+      // anything read before a close requested by another thread (the idle
+      // scan, a handler) reaches the channel. Its protocol state has been
+      // torn down, so drop them.
+      if (c == null || !c.isOpen()) {
         buf.release();
         return;
       }
@@ -3898,6 +3903,11 @@ public abstract class Server {
   private class NettyConnection extends Connection {
     private final io.netty.channel.Channel channel;
     private final long maxQueuedResponseBytes;
+    /**
+     * Set as soon as the connection is closed. The channel itself closes
+     * later when another thread asks: the close is queued to its loop.
+     */
+    private volatile boolean closed;
     /** Bytes being processed; only touched on the event loop. */
     private ByteBuf input;
     private final ReadableByteChannel readChannel = new ReadableByteChannel() {
@@ -3959,7 +3969,7 @@ public abstract class Server {
 
     @Override
     boolean isOpen() {
-      return channel.isOpen();
+      return !closed && channel.isOpen();
     }
 
     @Override
@@ -4041,6 +4051,7 @@ public abstract class Server {
 
     @Override
     void closeTransport() {
+      closed = true;
       channel.close();
     }
 
