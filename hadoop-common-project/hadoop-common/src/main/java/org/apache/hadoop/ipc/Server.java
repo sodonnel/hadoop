@@ -1918,8 +1918,11 @@ public abstract class Server {
    * <p>
    * As with the Reader threads, a full call queue blocks the event loop in
    * callQueue.put(), which stops reading on that loop's connections. That is
-   * the server's existing backpressure. Responses still drain, because
-   * handlers do not wait for their writes.
+   * the server's existing backpressure. Unlike NIO, where handlers write to
+   * the socket themselves, it also delays the responses for that loop's
+   * connections, which wait until the loop is free to write them. Handlers
+   * never wait for a write, so they keep draining the call queue and the
+   * loop always gets free.
    * <p>
    * Also as with NIO, at most ipc.server.read.connection-queue.size accepted
    * connections may wait for each event loop to take them up. When a loop
@@ -3961,8 +3964,35 @@ public abstract class Server {
 
     @Override
     void doRespond(RpcCall call) throws IOException {
-      // Checked before queueing this response, so one response larger than
+      // Send on the connection's event loop, which does the write whichever
+      // thread asks for it. A handler thread's response waits its turn
+      // there; one from the loop itself (an error response sent by the
+      // reader, such as a call queue backoff) is sent at once.
+      EventLoop loop = channel.eventLoop();
+      if (loop.inEventLoop()) {
+        send(call);
+        return;
+      }
+      try {
+        loop.execute(() -> send(call));
+      } catch (RejectedExecutionException e) {
+        // the loop has shut down, so the server is stopping
+        call.rpcResponse = null;
+        closeConnection(this);
+      }
+    }
+
+    /** Send a response. Runs on the event loop. */
+    private void send(RpcCall call) {
+      // Checked before writing this response, so one response larger than
       // the limit can still be sent to a client that is reading.
+      //
+      // Checked here on the loop, not by the thread that calls doRespond():
+      // the channel also counts writes that other threads have issued and
+      // the loop has not yet taken. While the loop is blocked in
+      // callQueue.put() those build up however fast the client reads, and
+      // counting them would close the connections of healthy clients. On
+      // the loop, only bytes the socket has not yet accepted are counted.
       if (maxQueuedResponseBytes > 0 && !channel.isWritable()) {
         LOG.info("{}: closing connection {}: more than {} bytes of"
             + " responses queued", Thread.currentThread().getName(), this,
@@ -3971,46 +4001,24 @@ public abstract class Server {
         closeConnection(this);
         return;
       }
-      if (!call.connection.useWrap) {
-        // Unwrapped responses may be sent in any order: the client matches
-        // each to its call by call id.
-        write(call);
-        return;
-      }
-      // SASL wrapping numbers the responses and the client rejects one that
-      // arrives out of sequence, so they must be written in the order they
-      // are wrapped. Wrapping on the calling thread cannot guarantee that:
-      // a handler thread's write is queued to the event loop, while a write
-      // made on the loop itself (an error response from the reader, such as
-      // a call queue backoff) is sent at once, ahead of responses that were
-      // wrapped earlier and are still queued. So wrap on the loop, which
-      // also does the write, immediately before writing.
-      EventLoop loop = channel.eventLoop();
-      if (loop.inEventLoop()) {
-        wrapAndWrite(call);
-        return;
-      }
-      try {
-        loop.execute(() -> wrapAndWrite(call));
-      } catch (RejectedExecutionException e) {
-        // the loop has shut down, so the server is stopping
-        call.rpcResponse = null;
-        closeConnection(this);
-      }
-    }
-
-    /** SASL wrap a response and write it. Runs on the event loop. */
-    private void wrapAndWrite(RpcCall call) {
-      try {
-        wrapWithSasl(call);
-      } catch (IOException | RuntimeException e) {
-        // The wrap may have used a sequence number, so no later response
-        // could be sent on this connection either.
-        LOG.warn("{}: closing connection {}: unable to wrap response for {}",
-            Thread.currentThread().getName(), this, call, e);
-        call.rpcResponse = null;
-        closeConnection(this);
-        return;
+      if (call.connection.useWrap) {
+        // SASL wrapping numbers the responses and the client rejects one
+        // that arrives out of sequence, so they must be written in the
+        // order they are wrapped. Wrapping here, immediately before the
+        // write, ensures that; wrapping on the thread that calls
+        // doRespond() would not, as a response from the loop itself
+        // overtakes those of handler threads that are waiting for the loop.
+        try {
+          wrapWithSasl(call);
+        } catch (IOException | RuntimeException e) {
+          // The wrap may have used a sequence number, so no later response
+          // could be sent on this connection either.
+          LOG.warn("{}: closing connection {}: unable to wrap response for"
+              + " {}", Thread.currentThread().getName(), this, call, e);
+          call.rpcResponse = null;
+          closeConnection(this);
+          return;
+        }
       }
       write(call);
     }

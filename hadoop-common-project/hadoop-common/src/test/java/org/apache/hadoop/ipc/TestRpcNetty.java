@@ -599,6 +599,51 @@ public class TestRpcNetty extends TestRpcBase {
     }
   }
 
+  /**
+   * The limit counts responses the client has yet to read, not responses
+   * that are waiting for their event loop. While a loop is blocked in
+   * callQueue.put() (full queue) it cannot write, so the responses the
+   * handlers complete meanwhile wait for it. A client that is reading must
+   * not be disconnected for those.
+   */
+  @Test
+  public void testQueuedResponseLimitWhileEventLoopBlocked()
+      throws Exception {
+    Configuration c = newConf();
+    c.setInt(CommonConfigurationKeys.IPC_SERVER_RPC_READ_THREADS_KEY, 1);
+    // one handler with a queue of one call, so the loop blocks on the rest
+    c.setInt(CommonConfigurationKeys.IPC_SERVER_HANDLER_QUEUE_SIZE_KEY, 1);
+    // smaller than one response
+    c.setLong(
+        CommonConfigurationKeys.IPC_SERVER_NETTY_MAX_QUEUED_RESPONSE_BYTES_KEY,
+        16);
+    RPC.Server server = newServerBuilder(c).setNumHandlers(1).build();
+    server.start();
+    TestRpcService proxy = null;
+    ExecutorService pool = Executors.newFixedThreadPool(8);
+    try {
+      final TestRpcService p = getClient(localhost(server.getPort()), c);
+      proxy = p;
+      assertEcho(p, "connect");
+      // All on one connection. Each takes long enough for the rest to
+      // arrive and be read together, so the loop blocks on one after
+      // another without returning to write the responses in between.
+      List<Future<?>> futures = new ArrayList<>();
+      for (int i = 0; i < 8; i++) {
+        futures.add(pool.submit(() -> {
+          p.sleep(null, newSleepRequest(200));
+          return null;
+        }));
+      }
+      for (Future<?> f : futures) {
+        f.get();
+      }
+    } finally {
+      pool.shutdownNow();
+      stop(server, proxy);
+    }
+  }
+
   private static boolean isBlockedInCallQueuePut(String threadPrefix) {
     for (Map.Entry<Thread, StackTraceElement[]> e
         : Thread.getAllStackTraces().entrySet()) {
