@@ -116,6 +116,17 @@ public class CommonConfigurationKeys extends CommonConfigurationKeysPublic {
       "ipc.server.tls.auxiliary-ports.enabled";
   public static final boolean IPC_SERVER_TLS_AUXILIARY_ENABLED_DEFAULT = false;
   /**
+   * Whether a connection on a TLS port may also negotiate SASL integrity or
+   * privacy protection (hadoop.rpc.protection), which encrypts the traffic a
+   * second time. If false, the default, the server offers SASL
+   * authentication only on TLS connections, whatever hadoop.rpc.protection
+   * says; connections on ports without TLS are not affected.
+   * PROTOTYPE (HADOOP-15977).
+   */
+  public static final String IPC_SERVER_TLS_SASL_WRAP_ENABLED_KEY =
+      "ipc.server.tls.sasl-wrap.enabled";
+  public static final boolean IPC_SERVER_TLS_SASL_WRAP_ENABLED_DEFAULT = false;
+  /**
    * Whether RPC clients connect using TLS. Keystores and truststores are read
    * from the file named by hadoop.ssl.client.conf (ssl-client.xml).
    * PROTOTYPE (HADOOP-15977).

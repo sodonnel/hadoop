@@ -525,6 +525,8 @@ public abstract class Server {
   // PROTOTYPE (HADOOP-15977): TLS on the main and auxiliary ports.
   private boolean tlsOnMainPort;
   private boolean tlsOnAuxiliaryPorts;
+  /** Whether TLS connections may also use SASL integrity or privacy. */
+  private boolean tlsSaslWrap;
   /** Server-mode factory for TLS engines; null when no port uses TLS. */
   private SSLFactory tlsFactory;
 
@@ -2807,6 +2809,11 @@ public abstract class Server {
     /** @return true while the transport is open. */
     abstract boolean isOpen();
 
+    /** @return true if the transport is TLS. */
+    boolean isTls() {
+      return false;
+    }
+
     /**
      * Send a response. Calls arrive in the order responses must be sent;
      * SASL wrapping, if used, must be applied in that same order.
@@ -3350,8 +3357,17 @@ public abstract class Server {
     
     private SaslServer createSaslServer(AuthMethod authMethod)
         throws IOException, InterruptedException {
-      final Map<String,?> saslProps =
+      Map<String,?> saslProps =
                   saslPropsResolver.getServerProperties(addr, ingressPort);
+      if (isTls() && !tlsSaslWrap) {
+        // TLS already gives this connection integrity and privacy. Offer
+        // SASL authentication only, so that responses are not wrapped and
+        // the traffic is not encrypted a second time.
+        Map<String, Object> authOnly = new HashMap<>(saslProps);
+        authOnly.put(Sasl.QOP,
+            SaslRpcServer.QualityOfProtection.AUTHENTICATION.getSaslQop());
+        saslProps = authOnly;
+      }
       return new SaslRpcServer(authMethod).create(this, saslProps, secretManager);
     }
     
@@ -3981,6 +3997,11 @@ public abstract class Server {
     }
 
     @Override
+    boolean isTls() {
+      return channel.pipeline().get(SslHandler.class) != null;
+    }
+
+    @Override
     void doRespond(RpcCall call) throws IOException {
       // Send on the connection's event loop, which does the write whichever
       // thread asks for it. A handler thread's response waits its turn
@@ -4362,6 +4383,9 @@ public abstract class Server {
     this.tlsOnAuxiliaryPorts = conf.getBoolean(
         CommonConfigurationKeys.IPC_SERVER_TLS_AUXILIARY_ENABLED_KEY,
         CommonConfigurationKeys.IPC_SERVER_TLS_AUXILIARY_ENABLED_DEFAULT);
+    this.tlsSaslWrap = conf.getBoolean(
+        CommonConfigurationKeys.IPC_SERVER_TLS_SASL_WRAP_ENABLED_KEY,
+        CommonConfigurationKeys.IPC_SERVER_TLS_SASL_WRAP_ENABLED_DEFAULT);
     if (tlsOnMainPort || tlsOnAuxiliaryPorts) {
       tlsFactory = new SSLFactory(SSLFactory.Mode.SERVER, conf);
       try {

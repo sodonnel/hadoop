@@ -2820,6 +2820,20 @@ are idle beyond the keepalive window.
 </property>
 
 <property>
+  <name>ipc.server.tls.sasl-wrap.enabled</name>
+  <value>false</value>
+  <description>
+    PROTOTYPE. Whether a connection on a TLS port may also negotiate SASL
+    integrity or privacy protection (hadoop.rpc.protection), which would
+    protect the traffic a second time inside TLS. If false, the server offers
+    SASL authentication only on TLS connections, whatever hadoop.rpc.protection
+    says, and a client that verifies the server's certificate accepts that.
+    Connections on ports without TLS are not affected: hadoop.rpc.protection
+    applies to them as before.
+  </description>
+</property>
+
+<property>
   <name>ipc.client.tls.enabled</name>
   <value>false</value>
   <description>

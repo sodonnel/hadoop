@@ -29,6 +29,7 @@ import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -94,6 +95,8 @@ public class SaslRpcClient {
 
   private SaslClient saslClient;
   private SaslPropertiesResolver saslPropsResolver;
+  /** The connection is TLS to a server whose certificate was verified. */
+  private boolean transportProtected;
   private AuthMethod authMethod;
   private static SaslClientFactory saslFactory;
   
@@ -209,6 +212,42 @@ public class SaslRpcClient {
    * @throws SaslException - error instantiating client
    * @throws IOException - misc errors
    */
+  /**
+   * Tell the client that the connection is protected by TLS, to a server
+   * whose certificate it has verified. It then also accepts a SASL
+   * negotiation that gives authentication only: a server does not offer
+   * integrity or privacy on a TLS connection, to avoid protecting the
+   * traffic twice. PROTOTYPE (HADOOP-15977).
+   *
+   * @param isProtected whether the transport is protected.
+   */
+  public void setTransportProtected(boolean isProtected) {
+    this.transportProtected = isProtected;
+  }
+
+  /**
+   * Add authentication, as the last choice, to the protection levels the
+   * client accepts. The configured levels keep their preference, so one of
+   * those is still used with a server that offers it.
+   */
+  private static Map<String, String> acceptAuthentication(
+      Map<String, String> saslProperties) {
+    final String auth =
+        SaslRpcServer.QualityOfProtection.AUTHENTICATION.getSaslQop();
+    String qop = saslProperties.get(Sasl.QOP);
+    if (qop == null || qop.trim().isEmpty()) {
+      return saslProperties;  // the mechanism's default is authentication
+    }
+    for (String level : qop.split(",")) {
+      if (level.trim().equalsIgnoreCase(auth)) {
+        return saslProperties;
+      }
+    }
+    Map<String, String> props = new HashMap<>(saslProperties);
+    props.put(Sasl.QOP, qop + "," + auth);
+    return props;
+  }
+
   private SaslClient createSaslClient(SaslAuth authType)
       throws SaslException, IOException {
     String saslUser = null;
@@ -218,6 +257,9 @@ public class SaslRpcClient {
     final String saslServerName = authType.getServerId();
     Map<String, String> saslProperties =
       saslPropsResolver.getClientProperties(serverAddr.getAddress());  
+    if (transportProtected) {
+      saslProperties = acceptAuthentication(saslProperties);
+    }
     CallbackHandler saslCallback = null;
     
     final AuthMethod method = AuthMethod.valueOf(authType.getMethod());

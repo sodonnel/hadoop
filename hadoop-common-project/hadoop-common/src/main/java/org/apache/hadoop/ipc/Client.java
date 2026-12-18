@@ -629,6 +629,12 @@ public class Client implements AutoCloseable {
       // for separate services.
       saslRpcClient = new SaslRpcClient(remoteId.getTicket(),
           remoteId.getProtocol(), remoteId.getAddress(), remoteId.conf);
+      // Over TLS the server offers SASL authentication only, so as not to
+      // protect the traffic twice. Accept that only if TLS is known to end
+      // at the real server; without the hostname check it may not, and
+      // then hadoop.rpc.protection must be honoured as it is without TLS.
+      saslRpcClient.setTransportProtected(
+          remoteId.getUseTls() && remoteId.getTlsHostnameVerification());
       return saslRpcClient.saslConnect(streams);
     }
 
