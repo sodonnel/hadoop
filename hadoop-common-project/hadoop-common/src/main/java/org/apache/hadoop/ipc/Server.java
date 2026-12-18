@@ -1546,7 +1546,6 @@ public abstract class Server {
     }
   }
 
-  /** Listens on the socket. Creates jobs for the handler threads*/
   /**
    * The accepting side of one RPC port: it binds the port, accepts
    * connections and feeds their bytes to {@link Connection#readAndProcess()}.
@@ -1611,7 +1610,10 @@ public abstract class Server {
     return new NioListener(listenPort);
   }
 
-  /** Listener using a java.nio selector and a pool of reader threads. */
+  /**
+   * Listener using a java.nio selector and a pool of reader threads.
+   * Listens on the socket. Creates jobs for the handler threads.
+   */
   private class NioListener extends Thread implements Listener {
     
     private ServerSocketChannel acceptChannel = null; //the accept channel
@@ -2524,15 +2526,15 @@ public abstract class Server {
       }
     }
 
-    //
-    // Remove calls that have been pending in the responseQueue 
-    // for a long time.
-    //
     /** The Responder only handles calls on NIO connections. */
     private SocketChannel nioChannel(RpcCall call) {
       return ((NioConnection) call.connection).channel;
     }
 
+    //
+    // Remove calls that have been pending in the responseQueue 
+    // for a long time.
+    //
     private void doPurge(RpcCall call, long now) {
       LinkedList<RpcCall> responseQueue = call.connection.responseQueue;
       synchronized (responseQueue) {
