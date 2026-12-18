@@ -18,6 +18,7 @@
 
 package org.apache.hadoop.ipc;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -156,6 +157,43 @@ public class TestRpcNettyTls extends TestRpcNetty {
     } finally {
       stop(server, proxy, unverified);
     }
+  }
+
+  /** Threads doing TLS handshake tasks for a server given the setting. */
+  private int handshakeThreads(Integer setting) throws Exception {
+    Configuration c = newConf();
+    if (setting != null) {
+      c.setInt(CommonConfigurationKeys.IPC_SERVER_TLS_HANDSHAKE_THREADS_KEY,
+          setting);
+    }
+    Server server = setupTestServer(c, 1);
+    TestRpcService proxy = null;
+    try {
+      proxy = getClient(localhost(server.getPort()), c);
+      assertEcho(proxy, "handshake");
+      return countThreadsNamed(
+          "IPC Server netty handshake on port " + server.getPort() + "-");
+    } finally {
+      stop(server, proxy);
+    }
+  }
+
+  /**
+   * The slow steps of a TLS handshake run on their own threads, not on
+   * the event loops, unless ipc.server.tls.handshake.threads is 0.
+   */
+  @Test
+  public void testHandshakeThreads() throws Exception {
+    assertTrue(handshakeThreads(null) > 0);
+    assertEquals(1, handshakeThreads(1));
+    assertEquals(0, handshakeThreads(0));
+    Configuration c = newConf();
+    c.setInt(CommonConfigurationKeys.IPC_SERVER_TLS_HANDSHAKE_THREADS_KEY, -1);
+    IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+        () -> newServerBuilder(c).build());
+    assertTrue(e.getMessage().contains(
+        CommonConfigurationKeys.IPC_SERVER_TLS_HANDSHAKE_THREADS_KEY),
+        e.getMessage());
   }
 
   /**

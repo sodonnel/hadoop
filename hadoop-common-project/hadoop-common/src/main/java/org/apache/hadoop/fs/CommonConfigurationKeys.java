@@ -123,6 +123,16 @@ public class CommonConfigurationKeys extends CommonConfigurationKeysPublic {
       "ipc.server.tls.auxiliary-ports.enabled";
   public static final boolean IPC_SERVER_TLS_AUXILIARY_ENABLED_DEFAULT = false;
   /**
+   * The number of threads, for each TLS listener port, that do the
+   * expensive part of a TLS handshake (the private key signature and
+   * certificate checks), so that the event loops stay free to serve
+   * established connections while many clients connect at once. 0 does
+   * that work on the event loops. PROTOTYPE (HADOOP-15977).
+   */
+  public static final String IPC_SERVER_TLS_HANDSHAKE_THREADS_KEY =
+      "ipc.server.tls.handshake.threads";
+  public static final int IPC_SERVER_TLS_HANDSHAKE_THREADS_DEFAULT = 4;
+  /**
    * Whether a connection on a TLS port may also negotiate SASL integrity or
    * privacy protection (hadoop.rpc.protection), which encrypts the traffic a
    * second time. If false, the default, the server offers SASL

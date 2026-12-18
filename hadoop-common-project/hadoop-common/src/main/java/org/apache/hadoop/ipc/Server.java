@@ -67,10 +67,12 @@ import java.util.Timer;
 import java.util.TimerTask;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -78,6 +80,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.stream.Collectors;
 
+import javax.net.ssl.SSLEngine;
 import javax.security.sasl.Sasl;
 import javax.security.sasl.SaslException;
 import javax.security.sasl.SaslServer;
@@ -1945,6 +1948,11 @@ public abstract class Server {
     private volatile boolean isOnAuxiliaryPort;
     /** Creates a TLS engine per connection; null for plaintext. */
     private final SSLFactory sslFactory;
+    /**
+     * Runs the TLS engine's handshake tasks; null to run them on the event
+     * loops, or for plaintext.
+     */
+    private final ExecutorService handshakeExecutor;
     /** Close a connection that queues more than this; 0 for no limit. */
     private final long maxQueuedResponseBytes;
     /** Limits the accepted connections each event loop has yet to take. */
@@ -1969,6 +1977,7 @@ public abstract class Server {
       EventLoopGroup accept = null;
       EventLoopGroup io = null;
       TrackingThreadFactory ioFactory = null;
+      ExecutorService handshake = null;
       try {
         acceptChannel.setOption(StandardSocketOptions.SO_REUSEADDR, reuseAddr);
         setReceiveBufferSize(acceptChannel);
@@ -1980,6 +1989,7 @@ public abstract class Server {
         ioFactory = new TrackingThreadFactory(
             "IPC Server netty reader on port " + listenPort);
         io = new NioEventLoopGroup(eventLoopThreads(), ioFactory);
+        handshake = newHandshakeExecutor();
         ServerBootstrap bootstrap = new ServerBootstrap()
             .group(accept, io)
             .channelFactory((io.netty.channel.ChannelFactory<ServerChannel>)
@@ -2012,8 +2022,12 @@ public abstract class Server {
         if (io != null) {
           io.shutdownGracefully(0, 0, TimeUnit.SECONDS);
         }
+        if (handshake != null) {
+          handshake.shutdownNow();
+        }
         throw e;
       }
+      handshakeExecutor = handshake;
       acceptGroup = accept;
       ioGroup = io;
       ioThreads = ioFactory;
@@ -2045,6 +2059,37 @@ public abstract class Server {
           .IPC_SERVER_NETTY_EVENT_LOOP_THREADS_MIN_AUTO);
     }
 
+    /**
+     * The threads for the TLS engines' handshake tasks. The JDK engine hands
+     * out the slow steps of a handshake, the private key signature and the
+     * certificate checks, as tasks. Netty runs them on the connection's
+     * event loop unless given an executor, and a loop that is signing is
+     * not serving its other connections. When many clients connect at once
+     * (after a restart or failover) that would stall every connection.
+     * @return null for a plaintext port, or if
+     * ipc.server.tls.handshake.threads is 0.
+     */
+    private ExecutorService newHandshakeExecutor() {
+      int n = conf.getInt(
+          CommonConfigurationKeys.IPC_SERVER_TLS_HANDSHAKE_THREADS_KEY,
+          CommonConfigurationKeys.IPC_SERVER_TLS_HANDSHAKE_THREADS_DEFAULT);
+      if (n < 0) {
+        throw new IllegalArgumentException(
+            CommonConfigurationKeys.IPC_SERVER_TLS_HANDSHAKE_THREADS_KEY
+                + " must be at least 0, not " + n);
+      }
+      if (sslFactory == null || n == 0) {
+        return null;
+      }
+      ThreadPoolExecutor pool = new ThreadPoolExecutor(n, n, 60,
+          TimeUnit.SECONDS, new LinkedBlockingQueue<>(),
+          new DefaultThreadFactory(
+              "IPC Server netty handshake on port " + listenPort, true));
+      // handshakes come in bursts; keep no threads between them
+      pool.allowCoreThreadTimeOut(true);
+      return pool;
+    }
+
     /** Set up the pipeline for an accepted connection. */
     void initConnectionPipeline(io.netty.channel.Channel ch)
         throws IOException, GeneralSecurityException {
@@ -2065,7 +2110,10 @@ public abstract class Server {
       if (sslFactory != null) {
         // The engine's protocols, cipher suites and client-auth setting come
         // from ssl-server.xml via SSLFactory. All TLS work is the JDK's.
-        ch.pipeline().addLast("tls", new SslHandler(sslFactory.createSSLEngine()));
+        SSLEngine engine = sslFactory.createSSLEngine();
+        ch.pipeline().addLast("tls", handshakeExecutor != null
+            ? new SslHandler(engine, false, handshakeExecutor)
+            : new SslHandler(engine));
       }
       // Like the Responder's purge: close the connection if a response
       // cannot be sent within ipc.server.purge.interval, so a client that
@@ -2103,6 +2151,9 @@ public abstract class Server {
       // stopped nothing will drain it. Interrupt the loops so they can exit.
       // A loop that is selecting just wakes up.
       ioThreads.interruptAll();
+      if (handshakeExecutor != null) {
+        handshakeExecutor.shutdownNow();
+      }
       acceptGroup.terminationFuture().awaitUninterruptibly(5, TimeUnit.SECONDS);
       ioGroup.terminationFuture().awaitUninterruptibly(5, TimeUnit.SECONDS);
     }

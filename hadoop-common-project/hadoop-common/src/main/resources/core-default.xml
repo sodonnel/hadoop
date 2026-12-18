@@ -2821,6 +2821,19 @@ are idle beyond the keepalive window.
 </property>
 
 <property>
+  <name>ipc.server.tls.handshake.threads</name>
+  <value>4</value>
+  <description>
+    PROTOTYPE. The number of threads, for each TLS listener port, that do the
+    expensive part of a TLS handshake: the private key signature and the
+    certificate checks. This keeps the Netty event loops free to serve
+    established connections while many clients connect at once, for example
+    after a restart. The threads end when idle. 0 does the work on the event
+    loops.
+  </description>
+</property>
+
+<property>
   <name>ipc.server.tls.sasl-wrap.enabled</name>
   <value>false</value>
   <description>
