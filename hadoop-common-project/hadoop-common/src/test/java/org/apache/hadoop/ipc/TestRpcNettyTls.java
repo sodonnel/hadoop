@@ -159,6 +159,51 @@ public class TestRpcNettyTls extends TestRpcNetty {
   }
 
   /**
+   * ipc.client.tls.ports: one client configuration uses TLS for the ports
+   * listed and plaintext for every other, so a client can reach a service
+   * with a TLS port and services without one.
+   */
+  @Test
+  public void testClientTlsOnlyForConfiguredPorts() throws Exception {
+    Server tlsServer = setupTestServer(newConf(true, false), 1);
+    Server plainServer = setupTestServer(newConf(false, false), 1);
+    TestRpcService tls = null;
+    TestRpcService plain = null;
+    TestRpcService wrong = null;
+    try {
+      Configuration c = newConf(false, true);
+      c.set(CommonConfigurationKeys.IPC_CLIENT_TLS_PORTS_KEY,
+          "1, " + tlsServer.getPort());
+      tls = getClient(localhost(tlsServer.getPort()), c);
+      plain = getClient(localhost(plainServer.getPort()), c);
+      assertEcho(tls, "TLS for a listed port");
+      assertEcho(plain, "plaintext for any other port");
+
+      // with the TLS port not listed, the client does not use TLS for it
+      Configuration other = newConf(false, true);
+      other.set(CommonConfigurationKeys.IPC_CLIENT_TLS_PORTS_KEY, "1");
+      final TestRpcService w =
+          getClient(localhost(tlsServer.getPort()), other);
+      wrong = w;
+      assertThrows(ServiceException.class,
+          () -> w.echo(null, newEchoRequest("plaintext to a TLS port")));
+    } finally {
+      stop(tlsServer, tls, wrong);
+      stop(plainServer, plain);
+    }
+  }
+
+  @Test
+  public void testClientTlsPortsMustBeNumbers() throws Exception {
+    Configuration c = newConf(false, true);
+    c.set(CommonConfigurationKeys.IPC_CLIENT_TLS_PORTS_KEY, "8020,namenode");
+    IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+        () -> getClient(localhost(1), c));
+    assertTrue(e.getMessage().contains(
+        CommonConfigurationKeys.IPC_CLIENT_TLS_PORTS_KEY), e.getMessage());
+  }
+
+  /**
    * Rollout shape: the main port stays on the unchanged NIO listener in
    * plaintext, and an auxiliary port serves TLS through Netty.
    */

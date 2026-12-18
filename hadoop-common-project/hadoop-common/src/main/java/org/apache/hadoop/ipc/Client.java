@@ -1805,7 +1805,8 @@ public class Client implements AutoCloseable {
       this.pingInterval = (doPing ? Client.getPingInterval(conf) : 0);
       this.useTls = conf.getBoolean(
           CommonConfigurationKeys.IPC_CLIENT_TLS_ENABLED_KEY,
-          CommonConfigurationKeys.IPC_CLIENT_TLS_ENABLED_DEFAULT);
+          CommonConfigurationKeys.IPC_CLIENT_TLS_ENABLED_DEFAULT)
+          && isTlsPort(conf, address.getPort());
       this.tlsHostnameVerification = conf.getBoolean(
           CommonConfigurationKeys.IPC_CLIENT_TLS_HOSTNAME_VERIFICATION_KEY,
           CommonConfigurationKeys.IPC_CLIENT_TLS_HOSTNAME_VERIFICATION_DEFAULT);
@@ -1874,6 +1875,32 @@ public class Client implements AutoCloseable {
 
     boolean getUseTls() {
       return useTls;
+    }
+
+    /**
+     * @return whether ipc.client.tls.enabled applies to a server port:
+     * true if ipc.client.tls.ports is empty or lists the port.
+     */
+    private static boolean isTlsPort(Configuration conf, int port) {
+      final int[] ports;
+      try {
+        ports = conf.getInts(CommonConfigurationKeys.IPC_CLIENT_TLS_PORTS_KEY);
+      } catch (NumberFormatException e) {
+        throw new IllegalArgumentException(
+            CommonConfigurationKeys.IPC_CLIENT_TLS_PORTS_KEY
+                + " must be a comma-separated list of ports, not "
+                + conf.get(CommonConfigurationKeys.IPC_CLIENT_TLS_PORTS_KEY),
+            e);
+      }
+      if (ports.length == 0) {
+        return true;
+      }
+      for (int p : ports) {
+        if (p == port) {
+          return true;
+        }
+      }
+      return false;
     }
 
     boolean getTlsHostnameVerification() {

@@ -2829,6 +2829,18 @@ are idle beyond the keepalive window.
 </property>
 
 <property>
+  <name>ipc.client.tls.ports</name>
+  <value></value>
+  <description>
+    PROTOTYPE. The server ports that ipc.client.tls.enabled applies to, as a
+    comma-separated list. Connections to any other port are made without TLS.
+    This lets a client use TLS for a service that has a TLS port, such as a
+    NameNode, while the other services it calls do not have one yet. Empty
+    means every port.
+  </description>
+</property>
+
+<property>
   <name>ipc.client.tls.hostname-verification.enabled</name>
   <value>true</value>
   <description>

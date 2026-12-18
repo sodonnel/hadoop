@@ -124,6 +124,15 @@ public class CommonConfigurationKeys extends CommonConfigurationKeysPublic {
       "ipc.client.tls.enabled";
   public static final boolean IPC_CLIENT_TLS_ENABLED_DEFAULT = false;
   /**
+   * The server ports that ipc.client.tls.enabled applies to, as a
+   * comma-separated list. Connections to any other port are made without
+   * TLS, so a client can use TLS for a service that has a TLS port (the
+   * NameNode) while other services it calls do not. Empty, the default,
+   * means every port. PROTOTYPE (HADOOP-15977).
+   */
+  public static final String IPC_CLIENT_TLS_PORTS_KEY =
+      "ipc.client.tls.ports";
+  /**
    * Whether RPC clients check that the server certificate matches the host
    * name they connected to. Disabling this allows man-in-the-middle attacks.
    * PROTOTYPE (HADOOP-15977).
