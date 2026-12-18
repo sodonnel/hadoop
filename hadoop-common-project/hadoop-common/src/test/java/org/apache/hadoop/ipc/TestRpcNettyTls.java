@@ -159,6 +159,53 @@ public class TestRpcNettyTls extends TestRpcNetty {
     }
   }
 
+  /**
+   * A client Configuration whose truststore holds only an unrelated
+   * certificate, so it does not trust the server. It names an
+   * ssl-client.xml that does not exist, so the stores are read from the
+   * Configuration itself.
+   */
+  private Configuration untrustingClientConf() throws Exception {
+    String trustStore = new File(BASEDIR, "otherTrustKS.jks").getPath();
+    KeyStoreTestUtil.createTrustStore(trustStore, "otherPass", "other",
+        KeyStoreTestUtil.generateCertificate("CN=other",
+            KeyStoreTestUtil.generateKeyPair("RSA"), 30, "SHA256withRSA"));
+    Configuration c = newConf(false, true);
+    c.set(SSLFactory.SSL_CLIENT_CONF_KEY, "no-such-ssl-client.xml");
+    c.set("ssl.client.truststore.location", trustStore);
+    c.set("ssl.client.truststore.password", "otherPass");
+    return c;
+  }
+
+  /**
+   * RPC clients are cached and shared by callers with different
+   * Configurations. Each must get TLS from its own settings, whichever
+   * connected first: not another caller's truststore, and not another
+   * caller's connection.
+   */
+  @Test
+  public void testTlsSettingsOfEachConfiguration() throws Exception {
+    for (boolean trustingFirst : new boolean[] {true, false}) {
+      Server server = setupTestServer(newConf(true, false), 1);
+      TestRpcService trusting = null;
+      TestRpcService untrusting = null;
+      try {
+        trusting = getClient(localhost(server.getPort()), newConf(false, true));
+        final TestRpcService u =
+            getClient(localhost(server.getPort()), untrustingClientConf());
+        untrusting = u;
+        if (trustingFirst) {
+          assertEcho(trusting, "trusted");
+        }
+        assertThrows(ServiceException.class,
+            () -> u.echo(null, newEchoRequest("not trusted")));
+        assertEcho(trusting, "trusted");
+      } finally {
+        stop(server, trusting, untrusting);
+      }
+    }
+  }
+
   /** Threads doing TLS handshake tasks for a server given the setting. */
   private int handshakeThreads(Integer setting) throws Exception {
     Configuration c = newConf();

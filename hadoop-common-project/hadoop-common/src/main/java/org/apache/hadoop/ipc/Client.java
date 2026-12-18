@@ -199,10 +199,13 @@ public class Client implements AutoCloseable {
   final private Configuration conf;
 
   private SocketFactory socketFactory;           // how to create sockets
-  // PROTOTYPE (HADOOP-15977): created on first TLS connection, shared by all
-  // TLS connections of this client and destroyed when the client stops.
+  // PROTOTYPE (HADOOP-15977): one factory for each distinct set of TLS
+  // settings (ConnectionId#getTlsSettings), created by the first connection
+  // that needs it and destroyed when the client stops. A Client is cached
+  // and shared by callers with different Configurations, so one factory
+  // for the whole client would give them all the first caller's truststore.
   private final Object tlsLock = new Object();
-  private SSLFactory tlsFactory;
+  private final Map<String, SSLFactory> tlsFactories = new HashMap<>();
   private final AtomicInteger refCount = new AtomicInteger(1);
 
   private final int connectionTimeout;
@@ -828,7 +831,7 @@ public class Client implements AutoCloseable {
      * reads while others write. See TlsStreams.
      */
     private SSLEngine createTlsEngine() throws IOException {
-      SSLFactory factory = getTlsFactory(remoteId.conf);
+      SSLFactory factory = getTlsFactory(remoteId);
       try {
         // the host as the caller gave it, for SNI and hostname checks
         SSLEngine engine = factory.createSSLEngine(remoteId.getTlsPeerHost(),
@@ -1461,18 +1464,20 @@ public class Client implements AutoCloseable {
     return socketFactory;
   }
 
-  private SSLFactory getTlsFactory(Configuration tlsConf) throws IOException {
+  private SSLFactory getTlsFactory(ConnectionId remoteId) throws IOException {
     synchronized (tlsLock) {
-      if (tlsFactory == null) {
-        SSLFactory factory = new SSLFactory(SSLFactory.Mode.CLIENT, tlsConf);
+      SSLFactory factory = tlsFactories.get(remoteId.getTlsSettings());
+      if (factory == null) {
+        factory = new SSLFactory(SSLFactory.Mode.CLIENT, remoteId.conf);
         try {
           factory.init();
         } catch (GeneralSecurityException e) {
+          factory.destroy();
           throw new IOException("Unable to initialize RPC client TLS", e);
         }
-        tlsFactory = factory;
+        tlsFactories.put(remoteId.getTlsSettings(), factory);
       }
-      return tlsFactory;
+      return factory;
     }
   }
 
@@ -1509,10 +1514,10 @@ public class Client implements AutoCloseable {
       }
     }
     synchronized (tlsLock) {
-      if (tlsFactory != null) {
-        tlsFactory.destroy();
-        tlsFactory = null;
+      for (SSLFactory factory : tlsFactories.values()) {
+        factory.destroy();
       }
+      tlsFactories.clear();
     }
   }
 
@@ -1776,6 +1781,11 @@ public class Client implements AutoCloseable {
     // and caches the answer, and the certificate must not be checked against
     // a name that came from reverse DNS.
     private final String tlsPeerHost;
+    // The settings the TLS factory is built from, or null without TLS. Part
+    // of this id's identity: connections made with different truststores
+    // must not be shared, or a caller would get a connection to a server
+    // that its own truststore might not accept.
+    private final String tlsSettings;
     private String saslQop; // here for testing
     private final Configuration conf; // used to get the expected kerberos principal name
 
@@ -1816,6 +1826,7 @@ public class Client implements AutoCloseable {
       this.tlsHostnameVerification = conf.getBoolean(
           CommonConfigurationKeys.IPC_CLIENT_TLS_HOSTNAME_VERIFICATION_KEY,
           CommonConfigurationKeys.IPC_CLIENT_TLS_HOSTNAME_VERIFICATION_DEFAULT);
+      this.tlsSettings = useTls ? tlsSettings(conf) : null;
       this.conf = conf;
     }
     
@@ -1909,6 +1920,36 @@ public class Client implements AutoCloseable {
       return false;
     }
 
+    /**
+     * @return the settings that decide which keys and certificates a TLS
+     * connection uses, or null if this connection does not use TLS.
+     */
+    String getTlsSettings() {
+      return tlsSettings;
+    }
+
+    /**
+     * The settings an SSLFactory in client mode is built from: where its
+     * ssl-client.xml is, and the stores named in the Configuration itself,
+     * which are used when that file is not on the classpath. Passwords are
+     * left out, so that they are not kept in connection ids.
+     */
+    private static String tlsSettings(Configuration conf) {
+      StringBuilder sb = new StringBuilder();
+      for (String key : new String[] {
+          SSLFactory.SSL_CLIENT_CONF_KEY,
+          SSLFactory.SSL_REQUIRE_CLIENT_CERT_KEY,
+          SSLFactory.SSL_ENABLED_PROTOCOLS_KEY,
+          SSLFactory.KEYSTORES_FACTORY_CLASS_KEY,
+          "ssl.client.truststore.location",
+          "ssl.client.truststore.type",
+          "ssl.client.keystore.location",
+          "ssl.client.keystore.type"}) {
+        sb.append(key).append('=').append(conf.get(key)).append('\n');
+      }
+      return sb.toString();
+    }
+
     boolean getTlsHostnameVerification() {
       return tlsHostnameVerification;
     }
@@ -1986,6 +2027,7 @@ public class Client implements AutoCloseable {
             && this.tcpNoDelay == that.tcpNoDelay
             && this.useTls == that.useTls
             && this.tlsHostnameVerification == that.tlsHostnameVerification
+            && Objects.equals(this.tlsSettings, that.tlsSettings)
             && isEqual(this.ticket, that.ticket);
       }
       return false;
@@ -2007,6 +2049,7 @@ public class Client implements AutoCloseable {
       result = PRIME * result + (tcpNoDelay ? 1231 : 1237);
       result = PRIME * result + (useTls ? 1231 : 1237);
       result = PRIME * result + (tlsHostnameVerification ? 1231 : 1237);
+      result = PRIME * result + Objects.hashCode(tlsSettings);
       result = PRIME * result + ((ticket == null) ? 0 : ticket.hashCode());
       return result;
     }
