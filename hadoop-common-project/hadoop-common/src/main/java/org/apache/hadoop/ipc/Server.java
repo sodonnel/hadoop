@@ -2186,6 +2186,12 @@ public abstract class Server {
         io.netty.channel.Channel child = (io.netty.channel.Channel) msg;
         if (blockedOn != null) {
           held.add(child);
+          // AUTO_READ is normally off already. But the bootstrap's acceptor
+          // knows nothing of the gate: after a failed accept (for example,
+          // out of file descriptors) it turns AUTO_READ off and, a second
+          // later, back on. Turn it off again, so that at most one read's
+          // connections are held rather than every one that arrives.
+          context.channel().config().setAutoRead(false);
         } else {
           handOn(child);
         }
