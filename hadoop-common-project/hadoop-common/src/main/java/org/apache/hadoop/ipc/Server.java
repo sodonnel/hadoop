@@ -3986,6 +3986,11 @@ public abstract class Server {
      * later when another thread asks: the close is queued to its loop.
      */
     private volatile boolean closed;
+    /**
+     * A flush is queued to the event loop, for responses written since
+     * the last one; only touched on the event loop.
+     */
+    private boolean flushQueued;
     /** Bytes being processed; only touched on the event loop. */
     private ByteBuf input;
     private final ReadableByteChannel readChannel = new ReadableByteChannel() {
@@ -4087,12 +4092,19 @@ public abstract class Server {
       // counting them would close the connections of healthy clients. On
       // the loop, only bytes the socket has not yet accepted are counted.
       if (maxQueuedResponseBytes > 0 && !channel.isWritable()) {
-        LOG.info("{}: closing connection {}: more than {} bytes of"
-            + " responses queued", Thread.currentThread().getName(), this,
-            maxQueuedResponseBytes);
-        call.rpcResponse = null;
-        closeConnection(this);
-        return;
+        // responses still waiting for their flush have not been offered to
+        // the socket; do that before counting them against the client
+        if (flushQueued) {
+          flush();
+        }
+        if (!channel.isWritable()) {
+          LOG.info("{}: closing connection {}: more than {} bytes of"
+              + " responses queued", Thread.currentThread().getName(), this,
+              maxQueuedResponseBytes);
+          call.rpcResponse = null;
+          closeConnection(this);
+          return;
+        }
       }
       if (call.connection.useWrap) {
         // SASL wrapping numbers the responses and the client rejects one
@@ -4120,7 +4132,7 @@ public abstract class Server {
       final int length = call.rpcResponse.remaining();
       ByteBuf out = Unpooled.wrappedBuffer(call.rpcResponse);
       call.rpcResponse = null;
-      channel.writeAndFlush(out).addListener(f -> {
+      channel.write(out).addListener(f -> {
         call.connection.decRpcCount();
         if (f.isSuccess()) {
           rpcMetrics.incrSentBytes(length);
@@ -4130,11 +4142,45 @@ public abstract class Server {
           closeConnection(this);
         }
       });
+      queueFlush();
+    }
+
+    /**
+     * Flush once for all the responses that are ready together. Handlers
+     * finish calls in bursts, and their responses for one connection are
+     * then queued to its loop one behind another. The flush is queued
+     * behind those, so they go to the socket in one write and, with TLS,
+     * share records, where a flush for each would cost a system call and a
+     * TLS record apiece. A response with nothing behind it is flushed as
+     * soon as the loop has written it.
+     */
+    private void queueFlush() {
+      if (flushQueued) {
+        return;
+      }
+      flushQueued = true;
+      try {
+        channel.eventLoop().execute(this::flush);
+      } catch (RejectedExecutionException e) {
+        flush();  // the loop is shutting down
+      }
+    }
+
+    private void flush() {
+      flushQueued = false;
+      channel.flush();
     }
 
     @Override
     void closeTransport() {
       closed = true;
+      // Closing fails responses that have not been flushed, and one may be
+      // the fatal response that says why the connection is being closed.
+      // On the loop a queued flush has yet to run, so flush now. From any
+      // other thread the close is queued to the loop behind that flush.
+      if (channel.eventLoop().inEventLoop() && flushQueued) {
+        flush();
+      }
       channel.close();
     }
 
